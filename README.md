@@ -1,5 +1,7 @@
 # laplaceliu/tycho_window
 
+> Part of the [Tycho](https://github.com/tycho-mbt/tycho) graphics stack — mounted there as the `window/` submodule.
+
 Thin pure-MoonBit native windowing, input event queue, and Vulkan WSI surface wrapper across **Linux** (Wayland + X11 via `dlopen`), **Windows** (Win32 via `LoadLibraryA`), and **macOS** (Cocoa + `CAMetalLayer` via `dlopen`) — zero GLFW, `libwayland-dev`, `libx11-dev`, or link-flag dependencies.
 
 ## Features
@@ -26,4 +28,4 @@ None required! Downstream `moon.pkg` files only need to import `laplaceliu/tycho
 
 ## Previewing Wayland on X11
 
-From the repository root, `./tools/run-wayland.sh <example> --window` automatically launches a nested `weston --backend=x11-backend.so` window (if no Wayland compositor is running) and sets `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `TYCHO_WINDOW_BACKEND=wayland`, and `VK_DRIVER_FILES` (defaulting to `lavapipe` inside nested Weston). See [window/wayland](../examples/window/wayland/README.md) for manual `weston` steps.
+From the meta-repo root, `python tools/run-wayland.py <example> --window` automatically launches a nested `weston --backend=x11-backend.so` window (if no Wayland compositor is running) and sets `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `TYCHO_WINDOW_BACKEND=wayland`, and `VK_DRIVER_FILES` (defaulting to `lavapipe` inside nested Weston). See [window/wayland](https://github.com/tycho-mbt/examples/tree/main/window/wayland) for manual `weston` steps.
