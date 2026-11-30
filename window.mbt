@@ -993,6 +993,15 @@ fn event_from_code(kind : Int, a : Int, b : Int, c : Int) -> Event {
 }
 
 ///|
+/// Raw event fetch for the platform backend layer: fills `out4` with
+/// `[kind, a, b, c]` and reports whether one event was dequeued. This is the
+/// same encoding the C backends produce, so `tycho_plat/backend` can stay
+/// primitive-only instead of depending on the typed `Event`.
+pub fn next_event_raw(win : UInt64, out4 : FixedArray[Int32]) -> Bool {
+  win_next_event_ffi(win, out4) != 0
+}
+
+///|
 pub fn poll_events(win : UInt64) -> Array[Event] {
   win_poll_ffi()
   let out : Array[Event] = []

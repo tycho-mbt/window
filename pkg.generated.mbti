@@ -167,6 +167,8 @@ pub fn native_display(UInt64) -> UInt64
 
 pub fn native_handle(UInt64) -> UInt64
 
+pub fn next_event_raw(UInt64, FixedArray[Int32]) -> Bool
+
 pub fn platform() -> Platform
 
 pub fn poll() -> Unit
