@@ -165,23 +165,31 @@ static int tycho_android_input(struct android_app *app, AInputEvent *event) {
     case AMOTION_EVENT_ACTION_DOWN:
     case AMOTION_EVENT_ACTION_POINTER_DOWN: {
       int32_t id = AMotionEvent_getPointerId(event, idx);
-      push_event(15, id, (int32_t)AMotionEvent_getX(event, idx),
-                 (int32_t)AMotionEvent_getY(event, idx));
+      int32_t x = (int32_t)AMotionEvent_getX(event, idx);
+      int32_t y = (int32_t)AMotionEvent_getY(event, idx);
+      push_event(15, id, x, y);
+      // Primary-pointer mouse compatibility: camera/gesture scenes consume
+      // mouse events, so a one-finger drag also reads as a left-button drag.
+      if (id == 0) push_event(6, 1, x, y); // MouseDown(Left, x, y)
       break;
     }
     case AMOTION_EVENT_ACTION_MOVE:
       for (size_t i = 0; i < count; i++) {
         int32_t id = AMotionEvent_getPointerId(event, i);
-        push_event(16, id, (int32_t)AMotionEvent_getX(event, i),
-                   (int32_t)AMotionEvent_getY(event, i));
+        int32_t x = (int32_t)AMotionEvent_getX(event, i);
+        int32_t y = (int32_t)AMotionEvent_getY(event, i);
+        push_event(16, id, x, y);
+        if (id == 0) push_event(5, x, y, 0); // MouseMove(x, y)
       }
       break;
     case AMOTION_EVENT_ACTION_UP:
     case AMOTION_EVENT_ACTION_POINTER_UP:
     case AMOTION_EVENT_ACTION_CANCEL: {
       int32_t id = AMotionEvent_getPointerId(event, idx);
-      push_event(17, id, (int32_t)AMotionEvent_getX(event, idx),
-                 (int32_t)AMotionEvent_getY(event, idx));
+      int32_t x = (int32_t)AMotionEvent_getX(event, idx);
+      int32_t y = (int32_t)AMotionEvent_getY(event, idx);
+      push_event(17, id, x, y);
+      if (id == 0) push_event(7, 1, x, y); // MouseUp(Left, x, y)
       break;
     }
     default:
@@ -376,6 +384,21 @@ void android_main(struct android_app *app) {
     snprintf(path, sizeof(path), "%s/stderr.log",
              app->activity->internalDataPath);
     if (freopen(path, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
+  }
+  // APK runs are interactive by default: open the host surface and stop after
+  // a frame budget so automated runs self-terminate. adb-pushed executables
+  // never reach android_main, so they stay headless (no TYCHO_WINDOW).
+  setenv("TYCHO_WINDOW", "1", 1);
+  setenv("TYCHO_ANDROID", "1", 1);
+  if (!getenv("TYCHO_FRAMES")) setenv("TYCHO_FRAMES", "1800", 1);
+  // Default screenshot target inside the app's internal storage so APK runs
+  // produce a pullable PNG (adb shell run-as <pkg> cat files/screenshot.png).
+  if (!getenv("TYCHO_SCREENSHOT") && app->activity &&
+      app->activity->internalDataPath) {
+    char shot[512];
+    snprintf(shot, sizeof(shot), "%s/screenshot.png",
+             app->activity->internalDataPath);
+    setenv("TYCHO_SCREENSHOT", shot, 1);
   }
   TYCHO_LOGI("android_main: entering MoonBit main");
   char *argv[] = {"tycho", NULL};
