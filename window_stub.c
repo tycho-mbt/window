@@ -7,7 +7,8 @@
 #include <string.h>
 #include <time.h>
 
-#if defined(__linux__)
+// Android also defines __linux__; window_android.c exports tycho_win_* there.
+#if defined(__linux__) && !defined(__ANDROID__)
 static double g_start_time = 0.0;
 static int g_init_done = 0;
 static int g_use_wayland = 0;
@@ -238,7 +239,7 @@ MOONBIT_FFI_EXPORT void tycho_win_wait_events(int32_t timeout_ms) {
   nanosleep(&ts, NULL);
 }
 
-#elif !defined(_WIN32) && !defined(__APPLE__)
+#elif !defined(_WIN32) && !defined(__APPLE__) && !defined(__ANDROID__)
 MOONBIT_FFI_EXPORT int32_t tycho_win_init(void) { return 0; }
 MOONBIT_FFI_EXPORT void tycho_win_terminate(void) {}
 MOONBIT_FFI_EXPORT uint64_t tycho_win_create(int32_t w, int32_t h, uint64_t t) {
@@ -305,6 +306,12 @@ struct TychoVkMetalSurfaceCreateInfoEXT {
   uint32_t flags;
   const void *pLayer;
 };
+struct TychoVkAndroidSurfaceCreateInfoKHR {
+  int32_t sType;
+  const void *pNext;
+  uint32_t flags;
+  void *window; // ANativeWindow*
+};
 
 MOONBIT_FFI_EXPORT uint64_t tycho_xlib_surface_ci_new(uint64_t dpy, uint64_t win) {
   struct TychoVkXlibSurfaceCreateInfoKHR *ci =
@@ -353,11 +360,24 @@ MOONBIT_FFI_EXPORT void tycho_metal_surface_ci_free(uint64_t p) {
   free((void *)(uintptr_t)p);
 }
 
+MOONBIT_FFI_EXPORT uint64_t tycho_android_surface_ci_new(uint64_t window) {
+  struct TychoVkAndroidSurfaceCreateInfoKHR *ci =
+      (struct TychoVkAndroidSurfaceCreateInfoKHR *)calloc(1, sizeof(*ci));
+  ci->sType = 1000008000; // VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR
+  ci->window = (void *)(uintptr_t)window;
+  return (uint64_t)(uintptr_t)ci;
+}
+MOONBIT_FFI_EXPORT void tycho_android_surface_ci_free(uint64_t p) {
+  free((void *)(uintptr_t)p);
+}
+
 MOONBIT_FFI_EXPORT int tycho_window_platform(void) {
 #if defined(_WIN32)
   return 1;
 #elif defined(__APPLE__)
   return 2;
+#elif defined(__ANDROID__)
+  return 3;
 #else
   return 0;
 #endif

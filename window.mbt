@@ -1058,10 +1058,12 @@ pub fn is_wayland() -> Bool {
 /// Kept for source compatibility with callers that branch on the OS. New code
 /// should prefer `laplaceliu/tycho/plat`'s `Target`, which also covers Android,
 /// iOS and the browser.
+#derive(Eq)
 pub(all) enum Platform {
   Linux
   Windows
   MacOS
+  Android
 }
 
 extern "c" fn window_platform_ffi() -> Int = "tycho_window_platform"
@@ -1071,6 +1073,7 @@ pub fn platform() -> Platform {
   match window_platform_ffi() {
     1 => Platform::Windows
     2 => Platform::MacOS
+    3 => Platform::Android
     _ => Platform::Linux
   }
 }
@@ -1094,6 +1097,12 @@ pub fn surface_extensions() -> FixedArray[String] {
       a[0] = "VK_KHR_surface"
       a[1] = "VK_EXT_metal_surface"
       a[2] = "VK_KHR_portability_enumeration"
+      a
+    }
+    Platform::Android => {
+      let a = FixedArray::make(2, "")
+      a[0] = "VK_KHR_surface"
+      a[1] = "VK_KHR_android_surface"
       a
     }
     Platform::Linux =>

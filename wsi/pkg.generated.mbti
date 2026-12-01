@@ -8,6 +8,8 @@ import {
 // Values
 pub fn create_surface(@tycho_vulkan.VkInstance, UInt64) -> @tycho_vulkan.VkSurfaceKHR
 
+pub fn create_surface_from_handles(@tycho_vulkan.VkInstance, Int32, UInt64, UInt64) -> @tycho_vulkan.VkSurfaceKHR
+
 // Errors
 
 // Types and methods

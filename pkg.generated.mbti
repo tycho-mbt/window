@@ -341,10 +341,12 @@ pub(all) enum MouseButton {
 pub fn MouseButton::from_index(Int32) -> Self
 pub fn MouseButton::index(Self) -> Int32
 
+#derive(Eq)
 pub(all) enum Platform {
   Linux
   Windows
   MacOS
+  Android
 }
 
 pub struct Window {

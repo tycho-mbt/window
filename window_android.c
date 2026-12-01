@@ -1,0 +1,387 @@
+// Android window backend for laplaceliu/tycho_window (NativeActivity host).
+//
+// Exports the same `tycho_win_*` C ABI the desktop backends export, so
+// `plat/backend/native` forwards unchanged. The OS owns the render surface:
+// `tycho_win_create` adopts the host `ANativeWindow*` instead of creating a
+// window, and lifecycle/input arrive through android_native_app_glue's
+// ALooper on the single native thread that also runs MoonBit and Vulkan.
+//
+// Event codes match tycho/plat/input.mbt:
+//   1 CloseRequested, 2 Resized, 3/4 Key, 15/16/17 Touch,
+//   18 SurfaceCreated, 19 SurfaceDestroyed, 20 AppSuspended, 21 AppResumed.
+#if defined(__ANDROID__)
+
+#include "moonbit.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include <android/configuration.h>
+#include <android/input.h>
+#include <android/log.h>
+#include <android/looper.h>
+#include <android/native_activity.h>
+#include <android/native_window.h>
+
+#include "android/android_native_app_glue.h"
+
+#define TYCHO_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "tycho", __VA_ARGS__)
+
+static struct android_app *g_app = NULL;
+static ANativeWindow *g_window = NULL; // acquired reference; host owns it
+static int g_should_close = 0;
+static double g_start_time = 0.0;
+
+// Single-producer/single-consumer event ring, all on the native thread.
+#define TYCHO_EV_CAP 256
+static int32_t g_events[TYCHO_EV_CAP][4];
+static int g_ev_head = 0; // next write
+static int g_ev_tail = 0; // next read
+
+static void push_event(int32_t kind, int32_t a, int32_t b, int32_t c) {
+  int next = (g_ev_head + 1) % TYCHO_EV_CAP;
+  if (next == g_ev_tail) return; // full: drop (256 events/frame is ample)
+  g_events[g_ev_head][0] = kind;
+  g_events[g_ev_head][1] = a;
+  g_events[g_ev_head][2] = b;
+  g_events[g_ev_head][3] = c;
+  g_ev_head = next;
+}
+
+static double now_sec(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void window_size(int32_t *w, int32_t *h) {
+  if (g_window) {
+    *w = ANativeWindow_getWidth(g_window);
+    *h = ANativeWindow_getHeight(g_window);
+  } else {
+    *w = 0;
+    *h = 0;
+  }
+}
+
+// ---------------------------------------------------------------- lifecycle
+
+// The glue registers its poll sources with callback=NULL, so ALooper_pollOnce
+// hands the source back in outData and the app must dispatch it itself.
+static int pump_looper(int timeout_ms) {
+  void *data = NULL;
+  int r = ALooper_pollOnce(timeout_ms, NULL, NULL, &data);
+  if (data != NULL) {
+    struct android_poll_source *src = (struct android_poll_source *)data;
+    src->process(g_app, src);
+  }
+  return r;
+}
+
+static void tycho_android_cmd(struct android_app *app, int32_t cmd) {
+  int32_t w, h;
+  switch (cmd) {
+  case APP_CMD_INIT_WINDOW:
+    if (app->window) {
+      if (g_window) ANativeWindow_release(g_window);
+      ANativeWindow_acquire(app->window);
+      g_window = app->window;
+      window_size(&w, &h);
+      TYCHO_LOGI("surface created %dx%d", w, h);
+      push_event(18, 0, 0, 0); // SurfaceCreated
+      push_event(2, w, h, 0);  // Resized
+    }
+    break;
+  case APP_CMD_TERM_WINDOW:
+    TYCHO_LOGI("surface destroyed");
+    push_event(19, 0, 0, 0); // SurfaceDestroyed
+    if (g_window) {
+      ANativeWindow_release(g_window);
+      g_window = NULL;
+    }
+    break;
+  case APP_CMD_WINDOW_RESIZED:
+  case APP_CMD_CONTENT_RECT_CHANGED:
+  case APP_CMD_CONFIG_CHANGED:
+    window_size(&w, &h);
+    push_event(2, w, h, 0); // Resized
+    break;
+  case APP_CMD_STOP:
+  case APP_CMD_PAUSE:
+  case APP_CMD_SAVE_STATE:
+    push_event(20, 0, 0, 0); // AppSuspended
+    break;
+  case APP_CMD_START:
+  case APP_CMD_RESUME:
+    push_event(21, 0, 0, 0); // AppResumed
+    break;
+  case APP_CMD_DESTROY:
+    push_event(1, 0, 0, 0); // CloseRequested
+    g_should_close = 1;
+    break;
+  default:
+    break;
+  }
+}
+
+// Minimal keycode -> X11-keysym table (plat.KeyCode::from_keysym decodes it).
+static int32_t keysym_of(int32_t keycode) {
+  switch (keycode) {
+  case AKEYCODE_BACK: return 0xff1b;    // Escape
+  case AKEYCODE_ENTER: return 0xff0d;
+  case AKEYCODE_TAB: return 0xff09;
+  case AKEYCODE_DEL: return 0xff08;     // Backspace
+  case AKEYCODE_SPACE: return 0x0020;
+  case AKEYCODE_DPAD_LEFT: return 0xff51;
+  case AKEYCODE_DPAD_UP: return 0xff52;
+  case AKEYCODE_DPAD_RIGHT: return 0xff53;
+  case AKEYCODE_DPAD_DOWN: return 0xff54;
+  case AKEYCODE_MOVE_HOME: return 0xff50;
+  case AKEYCODE_MOVE_END: return 0xff57;
+  case AKEYCODE_PAGE_UP: return 0xff55;
+  case AKEYCODE_PAGE_DOWN: return 0xff56;
+  case AKEYCODE_FORWARD_DEL: return 0xffff;
+  default:
+    if (keycode >= AKEYCODE_0 && keycode <= AKEYCODE_9)
+      return 0x0030 + (keycode - AKEYCODE_0);
+    if (keycode >= AKEYCODE_A && keycode <= AKEYCODE_Z)
+      return 0x0061 + (keycode - AKEYCODE_A);
+    return keycode; // Unknown(sym) preserves it
+  }
+}
+
+static int tycho_android_input(struct android_app *app, AInputEvent *event) {
+  int32_t type = AInputEvent_getType(event);
+  if (type == AINPUT_EVENT_TYPE_MOTION) {
+    int32_t action = AMotionEvent_getAction(event);
+    int32_t masked = action & AMOTION_EVENT_ACTION_MASK;
+    int32_t idx =
+        (action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >>
+        AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
+    size_t count = AMotionEvent_getPointerCount(event);
+    switch (masked) {
+    case AMOTION_EVENT_ACTION_DOWN:
+    case AMOTION_EVENT_ACTION_POINTER_DOWN: {
+      int32_t id = AMotionEvent_getPointerId(event, idx);
+      push_event(15, id, (int32_t)AMotionEvent_getX(event, idx),
+                 (int32_t)AMotionEvent_getY(event, idx));
+      break;
+    }
+    case AMOTION_EVENT_ACTION_MOVE:
+      for (size_t i = 0; i < count; i++) {
+        int32_t id = AMotionEvent_getPointerId(event, i);
+        push_event(16, id, (int32_t)AMotionEvent_getX(event, i),
+                   (int32_t)AMotionEvent_getY(event, i));
+      }
+      break;
+    case AMOTION_EVENT_ACTION_UP:
+    case AMOTION_EVENT_ACTION_POINTER_UP:
+    case AMOTION_EVENT_ACTION_CANCEL: {
+      int32_t id = AMotionEvent_getPointerId(event, idx);
+      push_event(17, id, (int32_t)AMotionEvent_getX(event, idx),
+                 (int32_t)AMotionEvent_getY(event, idx));
+      break;
+    }
+    default:
+      break;
+    }
+    return 1;
+  }
+  if (type == AINPUT_EVENT_TYPE_KEY) {
+    int32_t action = AKeyEvent_getAction(event);
+    int32_t sym = keysym_of(AKeyEvent_getKeyCode(event));
+    int32_t meta = AKeyEvent_getMetaState(event);
+    int32_t mods = 0;
+    if (meta & (AMETA_SHIFT_ON | AMETA_SHIFT_LEFT_ON | AMETA_SHIFT_RIGHT_ON))
+      mods |= 1;
+    if (meta & (AMETA_CTRL_ON | AMETA_CTRL_LEFT_ON | AMETA_CTRL_RIGHT_ON))
+      mods |= 4;
+    if (meta & (AMETA_ALT_ON | AMETA_ALT_LEFT_ON | AMETA_ALT_RIGHT_ON))
+      mods |= 8;
+    if (meta & (AMETA_META_ON | AMETA_META_LEFT_ON | AMETA_META_RIGHT_ON))
+      mods |= 64;
+    if (action == AKEY_EVENT_ACTION_DOWN)
+      push_event(3, sym, mods, 0);
+    else if (action == AKEY_EVENT_ACTION_UP)
+      push_event(4, sym, mods, 0);
+    // Let the system handle BACK etc. unless the app consumes it.
+    return 0;
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------- tycho_win_*
+
+MOONBIT_FFI_EXPORT int32_t tycho_win_init(void) { return g_app != NULL ? 1 : 0; }
+
+MOONBIT_FFI_EXPORT void tycho_win_terminate(void) {}
+
+MOONBIT_FFI_EXPORT int32_t tycho_win_is_wayland(void) { return 0; }
+
+MOONBIT_FFI_EXPORT uint64_t tycho_win_create(int32_t w, int32_t h,
+                                             uint64_t title_ptr) {
+  (void)w; (void)h; (void)title_ptr;
+  if (!g_app) return 0;
+  // The host may deliver INIT_WINDOW slightly after android_main starts;
+  // pump the looper until the surface exists (or the activity goes away).
+  for (int i = 0; i < 100 && !g_window && !g_should_close; i++) {
+    pump_looper(50);
+  }
+  return g_window ? 1 : 0;
+}
+
+MOONBIT_FFI_EXPORT void tycho_win_destroy(uint64_t p) {
+  (void)p; // host-owned: release happens on APP_CMD_TERM_WINDOW
+}
+
+MOONBIT_FFI_EXPORT int32_t tycho_win_should_close(uint64_t p) {
+  (void)p;
+  return g_should_close;
+}
+
+MOONBIT_FFI_EXPORT void tycho_win_set_should_close(uint64_t p, int32_t v) {
+  (void)p;
+  g_should_close = v ? 1 : 0;
+}
+
+MOONBIT_FFI_EXPORT int32_t tycho_win_width(uint64_t p) {
+  (void)p;
+  return g_window ? ANativeWindow_getWidth(g_window) : 0;
+}
+
+MOONBIT_FFI_EXPORT int32_t tycho_win_height(uint64_t p) {
+  (void)p;
+  return g_window ? ANativeWindow_getHeight(g_window) : 0;
+}
+
+MOONBIT_FFI_EXPORT int32_t tycho_win_take_resized(uint64_t p) {
+  (void)p;
+  return 0; // resize arrives as a Resized event; sync_size re-queries size
+}
+
+MOONBIT_FFI_EXPORT void tycho_win_set_title(uint64_t p, uint64_t t) {
+  (void)p; (void)t;
+}
+
+MOONBIT_FFI_EXPORT double tycho_win_mouse_x(uint64_t p) { (void)p; return 0.0; }
+MOONBIT_FFI_EXPORT double tycho_win_mouse_y(uint64_t p) { (void)p; return 0.0; }
+MOONBIT_FFI_EXPORT int32_t tycho_win_mouse_button(uint64_t p, int32_t b) {
+  (void)p; (void)b;
+  return 0;
+}
+
+MOONBIT_FFI_EXPORT void tycho_win_poll(void) {
+  if (!g_app) return;
+  // Drain every pending looper event (lifecycle + input).
+  while (pump_looper(0) >= 0) {
+  }
+}
+
+MOONBIT_FFI_EXPORT int32_t tycho_win_next_event(uint64_t p, int32_t *out4) {
+  (void)p;
+  if (g_ev_tail == g_ev_head) return 0;
+  out4[0] = g_events[g_ev_tail][0];
+  out4[1] = g_events[g_ev_tail][1];
+  out4[2] = g_events[g_ev_tail][2];
+  out4[3] = g_events[g_ev_tail][3];
+  g_ev_tail = (g_ev_tail + 1) % TYCHO_EV_CAP;
+  return 1;
+}
+
+MOONBIT_FFI_EXPORT void tycho_win_wait_events(int32_t timeout_ms) {
+  if (!g_app) return;
+  pump_looper(timeout_ms < 0 ? -1 : timeout_ms);
+}
+
+MOONBIT_FFI_EXPORT double tycho_win_time(void) {
+  return now_sec() - g_start_time;
+}
+
+MOONBIT_FFI_EXPORT uint64_t tycho_win_display(uint64_t p) {
+  (void)p;
+  return 0; // VK_KHR_android_surface only needs the window
+}
+
+MOONBIT_FFI_EXPORT uint64_t tycho_win_handle(uint64_t p) {
+  (void)p;
+  return (uint64_t)(uintptr_t)g_window;
+}
+
+MOONBIT_FFI_EXPORT uint64_t tycho_win_monitor(uint64_t p) {
+  (void)p;
+  return 0;
+}
+
+MOONBIT_FFI_EXPORT void tycho_win_set_cursor_mode(uint64_t p, int32_t m) {
+  (void)p; (void)m;
+}
+MOONBIT_FFI_EXPORT void tycho_win_set_cursor_shape(uint64_t p, int32_t s) {
+  (void)p; (void)s;
+}
+MOONBIT_FFI_EXPORT void tycho_win_set_clipboard(uint64_t p, uint64_t t) {
+  (void)p; (void)t;
+}
+MOONBIT_FFI_EXPORT uint64_t tycho_win_get_clipboard(uint64_t p) {
+  (void)p;
+  return (uint64_t)(uintptr_t)strdup("");
+}
+MOONBIT_FFI_EXPORT void tycho_win_set_fullscreen(uint64_t p, int32_t f) {
+  (void)p; (void)f;
+}
+MOONBIT_FFI_EXPORT int32_t tycho_win_is_fullscreen(uint64_t p) {
+  (void)p;
+  return 1; // the activity owns the whole screen
+}
+MOONBIT_FFI_EXPORT double tycho_win_content_scale(uint64_t p) {
+  (void)p;
+  if (g_app && g_app->config) {
+    int32_t density = AConfiguration_getDensity(g_app->config);
+    if (density > 0) return (double)density / 160.0;
+  }
+  return 1.0;
+}
+MOONBIT_FFI_EXPORT void tycho_win_set_bg_color(uint64_t p, int32_t r, int32_t g,
+                                               int32_t b) {
+  (void)p; (void)r; (void)g; (void)b;
+}
+MOONBIT_FFI_EXPORT int32_t tycho_win_has_pending_sync(uint64_t p) {
+  (void)p;
+  return 0;
+}
+MOONBIT_FFI_EXPORT void tycho_win_finish_sync(uint64_t p) { (void)p; }
+
+// ---------------------------------------------------------------- entry point
+
+// Provided by the moon-generated link core (T main / T moonbit_main).
+extern int main(int argc, char **argv);
+
+// android_native_app_glue calls this on the dedicated native thread it spawns
+// from ANativeActivity_onCreate. Everything (MoonBit runtime, Vulkan, input)
+// runs on this one thread; the looper is already prepared here.
+void android_main(struct android_app *app) {
+  g_app = app;
+  g_start_time = now_sec();
+  app->onAppCmd = tycho_android_cmd;
+  app->onInputEvent = tycho_android_input;
+  // An APK's stdout is /dev/null; route MoonBit println to the app's internal
+  // storage so `adb shell run-as <pkg> cat files/stdout.log` can verify the
+  // example contract (OK/FAIL lines).
+  if (app->activity && app->activity->internalDataPath) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/stdout.log",
+             app->activity->internalDataPath);
+    if (freopen(path, "w", stdout)) setvbuf(stdout, NULL, _IOLBF, 0);
+    snprintf(path, sizeof(path), "%s/stderr.log",
+             app->activity->internalDataPath);
+    if (freopen(path, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
+  }
+  TYCHO_LOGI("android_main: entering MoonBit main");
+  char *argv[] = {"tycho", NULL};
+  main(1, argv);
+  TYCHO_LOGI("android_main: MoonBit main returned");
+  if (app->activity) ANativeActivity_finish(app->activity);
+}
+
+#endif // __ANDROID__
