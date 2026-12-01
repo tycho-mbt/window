@@ -1,8 +1,9 @@
 import {
-  "laplaceliu/tycho_vulkan" @vk,
+  "moonbitlang/core/encoding/utf8" @utf8,
 }
 
 pkgtype(kind: "foreign_library")
+supported_targets = "native"
 
 options(
   "native-stub": [ "window_stub.c", "window_x11.c", "window_wayland.c", "window_win32.c", "window_macos.c" ],

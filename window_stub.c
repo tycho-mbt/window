@@ -362,3 +362,35 @@ MOONBIT_FFI_EXPORT int tycho_window_platform(void) {
   return 0;
 #endif
 }
+
+// C-string helpers for the MoonBit layer.
+//
+// These used to come from `laplaceliu/tycho_vulkan` (`@vk.cstr` / `@vk.free_ptr`
+// / `@vk.read_cstr`), which meant the window module depended on the Vulkan
+// bindings just to pass a title to its own C stub. They are generic string
+// marshalling, so they belong here; `window` no longer imports the Vulkan
+// package at all (see roadmap/adr-005-module-architecture.md, decision D3).
+
+MOONBIT_FFI_EXPORT uint64_t tycho_win_cstr(const uint8_t *s, int32_t n) {
+  if (n < 0) return 0;
+  char *p = (char *)malloc((size_t)n + 1);
+  if (!p) return 0;
+  if (n > 0) memcpy(p, s, (size_t)n);
+  p[n] = '\0';
+  return (uint64_t)(uintptr_t)p;
+}
+
+MOONBIT_FFI_EXPORT void tycho_win_cstr_free(uint64_t p) {
+  free((void *)(uintptr_t)p);
+}
+
+// Copies a C string into a MoonBit string (UTF-8 bytes widened to UTF-16 code
+// units one-to-one, same as the Vulkan helper this replaces).
+MOONBIT_FFI_EXPORT moonbit_string_t tycho_win_read_cstr(uint64_t p) {
+  const char *s = (const char *)(uintptr_t)p;
+  if (!s) return moonbit_make_string_raw(0);
+  int32_t len = (int32_t)strlen(s);
+  moonbit_string_t out = moonbit_make_string_raw(len);
+  for (int32_t i = 0; i < len; i++) out[i] = (uint16_t)(unsigned char)s[i];
+  return out;
+}

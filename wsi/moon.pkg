@@ -1,0 +1,15 @@
+import {
+  "laplaceliu/tycho_window" @win,
+  "laplaceliu/tycho_vulkan" @vk,
+}
+
+// Vulkan WSI glue: the one place that needs both a window handle and a Vulkan
+// instance.
+//
+// It cannot live in `laplaceliu/tycho_window` (a window backend must not depend
+// on the Vulkan bindings -- the Android, iOS and browser window backends would
+// otherwise have to link a loader they never use) and it cannot live in
+// `laplaceliu/tycho_vulkan` (the bindings must not know about window systems).
+// See roadmap/adr-005-module-architecture.md, decision D3.
+pkgtype(kind: "library")
+supported_targets = "native"

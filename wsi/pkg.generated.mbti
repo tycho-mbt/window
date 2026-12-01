@@ -1,0 +1,17 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "laplaceliu/tycho_window/wsi"
+
+import {
+  "laplaceliu/tycho_vulkan",
+}
+
+// Values
+pub fn create_surface(@tycho_vulkan.VkInstance, UInt64) -> @tycho_vulkan.VkSurfaceKHR
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

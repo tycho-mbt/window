@@ -2,7 +2,6 @@
 package "laplaceliu/tycho_window"
 
 import {
-  "laplaceliu/tycho_vulkan",
   "moonbitlang/core/debug",
 }
 
@@ -138,8 +137,6 @@ pub fn clipboard_text(UInt64) -> String
 pub fn content_scale(UInt64) -> Double
 
 pub fn create(Int32, Int32, String) -> UInt64
-
-pub fn create_surface(@tycho_vulkan.VkInstance, UInt64) -> @tycho_vulkan.VkSurfaceKHR
 
 pub fn destroy(UInt64) -> Unit
 

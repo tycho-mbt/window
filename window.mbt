@@ -81,6 +81,30 @@ extern "c" fn metal_surface_ci_new_ffi(layer : UInt64) -> UInt64 = "tycho_metal_
 
 extern "c" fn metal_surface_ci_free_ffi(p : UInt64) = "tycho_metal_surface_ci_free"
 
+// C-string marshalling for the stubs below. `tycho_vulkan` used to provide
+// these (`@vk.cstr` / `@vk.free_ptr` / `@vk.read_cstr`), which made the window
+// module depend on the Vulkan bindings to pass a title to its own C stub. They
+// are generic string helpers, so they live next to the stubs that need them.
+#borrow(s)
+extern "c" fn cstr_ffi(s : Bytes, len : Int32) -> UInt64 = "tycho_win_cstr"
+
+fn cstr(s : String) -> UInt64 {
+  let b = @utf8.encode(s)
+  cstr_ffi(b, b.length())
+}
+
+extern "c" fn cstr_free_ffi(p : UInt64) = "tycho_win_cstr_free"
+
+fn free_cstr(p : UInt64) -> Unit {
+  cstr_free_ffi(p)
+}
+
+extern "c" fn read_cstr_ffi(p : UInt64) -> String = "tycho_win_read_cstr"
+
+fn read_cstr(p : UInt64) -> String {
+  read_cstr_ffi(p)
+}
+
 ///|
 pub const KEY_ESCAPE : Int = 0xff1b
 
@@ -634,7 +658,7 @@ pub fn terminate() -> Unit {
 
 ///|
 pub fn create(w : Int, h : Int, title : String) -> UInt64 {
-  win_create_ffi(w, h, @vk.cstr(title))
+  win_create_ffi(w, h, cstr(title))
 }
 
 ///|
@@ -679,9 +703,9 @@ pub fn Window::init() -> Unit raise WindowError {
 ///|
 pub fn Window::new(desc : WindowDesc) -> Window raise WindowError {
   Window::init()
-  let title = @vk.cstr(desc.title)
+  let title = cstr(desc.title)
   let handle = win_create_ffi(desc.width, desc.height, title)
-  @vk.free_ptr(title)
+  free_cstr(title)
   if handle == 0 {
     raise WindowError::CreateFailed(desc.title)
   }
@@ -741,9 +765,9 @@ pub fn Window::native_handle(self : Window) -> UInt64 {
 
 ///|
 pub fn Window::set_title(self : Window, title : String) -> Unit {
-  let s = @vk.cstr(title)
+  let s = cstr(title)
   win_set_title_ffi(self.handle, s)
-  @vk.free_ptr(s)
+  free_cstr(s)
 }
 
 ///|
@@ -865,9 +889,9 @@ pub fn monitor_handle(win : UInt64) -> UInt64 {
 
 ///|
 pub fn set_title(win : UInt64, title : String) -> Unit {
-  let s = @vk.cstr(title)
+  let s = cstr(title)
   win_set_title_ffi(win, s)
-  @vk.free_ptr(s)
+  free_cstr(s)
 }
 
 ///|
@@ -895,9 +919,9 @@ pub fn set_cursor_shape(win : UInt64, shape : CursorShape) -> Unit {
 
 ///|
 pub fn set_clipboard_text(win : UInt64, text : String) -> Unit {
-  let s = @vk.cstr(text)
+  let s = cstr(text)
   win_set_clipboard_ffi(win, s)
-  @vk.free_ptr(s)
+  free_cstr(s)
 }
 
 ///|
@@ -906,8 +930,8 @@ pub fn clipboard_text(win : UInt64) -> String {
   if ptr == (0 : UInt64) {
     ""
   } else {
-    let s = @vk.read_cstr(ptr)
-    @vk.free_ptr(ptr)
+    let s = read_cstr(ptr)
+    free_cstr(ptr)
     s
   }
 }
@@ -1029,61 +1053,11 @@ pub fn is_wayland() -> Bool {
 }
 
 ///|
-// Creates a Vulkan surface for the window using pure MoonBit @vk structs &
-// InstanceFn dispatch across Linux (Wayland/Xlib), Windows (Win32), and macOS (Metal).
-pub fn create_surface(inst : @vk.VkInstance, win : UInt64) -> @vk.VkSurfaceKHR {
-  let ifn = @vk.InstanceFn::load(inst)
-  let out = FixedArray::make(1, @vk.VkSurfaceKHR::null())
-  match platform() {
-    Platform::Windows => {
-      let ci_ptr = win32_surface_ci_new_ffi(win_display_ffi(win), win_handle_ffi(win))
-      let ci = @vk.VkWin32SurfaceCreateInfoKHR::from_ptr(ci_ptr)
-      let _ = (ifn.vkCreateWin32SurfaceKHR)(
-        inst,
-        ci,
-        @vk.VkAllocationCallbacks::null(),
-        out,
-      )
-      win32_surface_ci_free_ffi(ci_ptr)
-    }
-    Platform::MacOS => {
-      let ci_ptr = metal_surface_ci_new_ffi(win_handle_ffi(win))
-      let ci = @vk.VkMetalSurfaceCreateInfoEXT::from_ptr(ci_ptr)
-      let _ = (ifn.vkCreateMetalSurfaceEXT)(
-        inst,
-        ci,
-        @vk.VkAllocationCallbacks::null(),
-        out,
-      )
-      metal_surface_ci_free_ffi(ci_ptr)
-    }
-    Platform::Linux =>
-      if win_is_wayland_ffi() != 0 {
-        let ci_ptr = wl_surface_ci_new_ffi(win_display_ffi(win), win_handle_ffi(win))
-        let ci = @vk.VkWaylandSurfaceCreateInfoKHR::from_ptr(ci_ptr)
-        let _ = (ifn.vkCreateWaylandSurfaceKHR)(
-          inst,
-          ci,
-          @vk.VkAllocationCallbacks::null(),
-          out,
-        )
-        wl_surface_ci_free_ffi(ci_ptr)
-      } else {
-        let ci_ptr = xlib_surface_ci_new_ffi(win_display_ffi(win), win_handle_ffi(win))
-        let ci = @vk.VkXlibSurfaceCreateInfoKHR::from_ptr(ci_ptr)
-        let _ = (ifn.vkCreateXlibSurfaceKHR)(
-          inst,
-          ci,
-          @vk.VkAllocationCallbacks::null(),
-          out,
-        )
-        xlib_surface_ci_free_ffi(ci_ptr)
-      }
-  }
-  out[0]
-}
-
-///|
+/// Which desktop platform the window backend is running on.
+///
+/// Kept for source compatibility with callers that branch on the OS. New code
+/// should prefer `laplaceliu/tycho/plat`'s `Target`, which also covers Android,
+/// iOS and the browser.
 pub(all) enum Platform {
   Linux
   Windows
@@ -1102,7 +1076,11 @@ pub fn platform() -> Platform {
 }
 
 ///|
-// Instance extensions needed to present to a native window on this platform.
+/// Instance extensions needed to present to a native window on this platform.
+///
+/// This is a pure table of names -- it never touches a Vulkan type, which is why
+/// it can stay here. Actually creating the surface is Vulkan work and lives in
+/// `laplaceliu/tycho_window/wsi`.
 pub fn surface_extensions() -> FixedArray[String] {
   match platform() {
     Platform::Windows => {
@@ -1119,7 +1097,7 @@ pub fn surface_extensions() -> FixedArray[String] {
       a
     }
     Platform::Linux =>
-      if win_is_wayland_ffi() != 0 {
+      if is_wayland() {
         let a = FixedArray::make(2, "")
         a[0] = "VK_KHR_surface"
         a[1] = "VK_KHR_wayland_surface"
