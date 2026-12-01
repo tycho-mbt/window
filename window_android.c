@@ -18,12 +18,15 @@
 #include <string.h>
 #include <time.h>
 
+#include <android/choreographer.h>
 #include <android/configuration.h>
 #include <android/input.h>
 #include <android/log.h>
 #include <android/looper.h>
 #include <android/native_activity.h>
 #include <android/native_window.h>
+#include <pthread.h>
+#include <stdatomic.h>
 
 #include "android/android_native_app_glue.h"
 
@@ -360,6 +363,77 @@ MOONBIT_FFI_EXPORT int32_t tycho_win_has_pending_sync(uint64_t p) {
 }
 MOONBIT_FFI_EXPORT void tycho_win_finish_sync(uint64_t p) { (void)p; }
 
+// ------------------------------------------------- AChoreographer vsync clock
+//
+// M3 frame pacing. AChoreographer dispatches its frame callback on the calling
+// thread's looper, so blocking the render thread on it would deadlock. Instead a
+// dedicated thread runs its own ALooper, reposts a frame callback every vsync,
+// and publishes the latest vsync timestamp + refresh period. The render thread
+// calls tycho_win_wait_frame() to sleep until the next vsync boundary. Opt-in
+// via TYCHO_ANDROID_CHOREOGRAPHER=1 (FIFO present already vsync-locks by default).
+
+static AChoreographer *g_choreo = NULL;
+static atomic_long g_vsync_ns = 0;
+static atomic_long g_period_ns = 16666667; // 60 Hz until measured
+static atomic_int g_choreo_ready = 0;
+static int g_choreo_enabled = 0;
+
+static void tycho_vsync_cb(long frameTimeNanos, void *data) {
+  (void)data;
+  long prev = atomic_load(&g_vsync_ns);
+  if (prev > 0 && frameTimeNanos > prev) {
+    long p = frameTimeNanos - prev;
+    if (p > 1000000 && p < 100000000) atomic_store(&g_period_ns, p);
+  }
+  atomic_store(&g_vsync_ns, frameTimeNanos);
+  atomic_store(&g_choreo_ready, 1);
+  if (g_choreo) AChoreographer_postFrameCallback(g_choreo, tycho_vsync_cb, NULL);
+}
+
+static void *tycho_vsync_thread(void *arg) {
+  (void)arg;
+  ALooper_prepare(0);
+  g_choreo = AChoreographer_getInstance();
+  if (g_choreo) {
+    AChoreographer_postFrameCallback(g_choreo, tycho_vsync_cb, NULL);
+    for (;;) {
+      ALooper_pollOnce(-1, NULL, NULL, NULL);
+    }
+  }
+  return NULL;
+}
+
+static void tycho_choreo_start(void) {
+  if (g_choreo_enabled) return;
+  g_choreo_enabled = 1;
+  pthread_t tid;
+  pthread_create(&tid, NULL, tycho_vsync_thread, NULL);
+  pthread_detach(tid);
+  TYCHO_LOGI("AChoreographer vsync clock started");
+}
+
+// Sleep until the next vsync boundary tracked by the choreographer thread.
+MOONBIT_FFI_EXPORT void tycho_win_wait_frame(void) {
+  if (!g_choreo_enabled || !atomic_load(&g_choreo_ready)) return;
+  long period = atomic_load(&g_period_ns);
+  long last = atomic_load(&g_vsync_ns);
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  long now = (long)ts.tv_sec * 1000000000L + ts.tv_nsec;
+  long next = last + period;
+  while (next <= now) next += period;
+  long delay = next - now;
+  if (delay > 0 && delay < period) {
+    struct timespec req = {delay / 1000000000L, delay % 1000000000L};
+    nanosleep(&req, NULL);
+  }
+}
+
+MOONBIT_FFI_EXPORT double tycho_win_refresh_rate(void) {
+  long p = atomic_load(&g_period_ns);
+  return p > 0 ? 1e9 / (double)p : 60.0;
+}
+
 // ---------------------------------------------------------------- entry point
 
 // Provided by the moon-generated link core (T main / T moonbit_main).
@@ -400,6 +474,7 @@ void android_main(struct android_app *app) {
              app->activity->internalDataPath);
     setenv("TYCHO_SCREENSHOT", shot, 1);
   }
+  if (getenv("TYCHO_ANDROID_CHOREOGRAPHER")) tycho_choreo_start();
   TYCHO_LOGI("android_main: entering MoonBit main");
   char *argv[] = {"tycho", NULL};
   main(1, argv);

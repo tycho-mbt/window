@@ -172,6 +172,8 @@ pub fn poll() -> Unit
 
 pub fn poll_events(UInt64) -> Array[Event]
 
+pub fn refresh_rate() -> Double
+
 pub fn set_bg_color(UInt64, Int32, Int32, Int32) -> Unit
 
 pub fn set_clipboard_text(UInt64, String) -> Unit
@@ -197,6 +199,8 @@ pub fn terminate() -> Unit
 pub fn time() -> Double
 
 pub fn wait_events(Int32) -> Unit
+
+pub fn wait_frame() -> Unit
 
 pub fn width(UInt64) -> Int32
 

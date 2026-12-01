@@ -63,6 +63,10 @@ extern "c" fn win_finish_sync_ffi(win : UInt64) = "tycho_win_finish_sync"
 
 extern "c" fn win_wait_events_ffi(timeout_ms : Int32) = "tycho_win_wait_events"
 
+extern "c" fn win_wait_frame_ffi() = "tycho_win_wait_frame"
+
+extern "c" fn win_refresh_rate_ffi() -> Double = "tycho_win_refresh_rate"
+
 extern "c" fn win_is_wayland_ffi() -> Int32 = "tycho_win_is_wayland"
 
 extern "c" fn xlib_surface_ci_new_ffi(dpy : UInt64, win : UInt64) -> UInt64 = "tycho_xlib_surface_ci_new"
@@ -969,6 +973,20 @@ pub fn finish_sync(win : UInt64) -> Unit {
 ///|
 pub fn wait_events(timeout_ms : Int) -> Unit {
   win_wait_events_ffi(timeout_ms)
+}
+
+///|
+/// Sleep until the next display vsync. On Android with the AChoreographer clock
+/// enabled (TYCHO_ANDROID_CHOREOGRAPHER=1) this aligns the render loop to the
+/// refresh boundary; elsewhere it is a no-op (FIFO present already vsync-locks).
+pub fn wait_frame() -> Unit {
+  win_wait_frame_ffi()
+}
+
+///|
+/// Display refresh rate in Hz (Android AChoreographer-measured; 60 elsewhere).
+pub fn refresh_rate() -> Double {
+  win_refresh_rate_ffi()
 }
 
 ///|

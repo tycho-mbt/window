@@ -274,6 +274,8 @@ MOONBIT_FFI_EXPORT void tycho_win_set_bg_color(uint64_t p, int32_t r, int32_t g,
 MOONBIT_FFI_EXPORT int32_t tycho_win_has_pending_sync(uint64_t p) { (void)p; return 0; }
 MOONBIT_FFI_EXPORT void tycho_win_finish_sync(uint64_t p) { (void)p; }
 MOONBIT_FFI_EXPORT void tycho_win_wait_events(int32_t timeout_ms) { (void)timeout_ms; }
+MOONBIT_FFI_EXPORT void tycho_win_wait_frame(void) {}
+MOONBIT_FFI_EXPORT double tycho_win_refresh_rate(void) { return 60.0; }
 MOONBIT_FFI_EXPORT int32_t tycho_win_is_wayland(void) { return 0; }
 #endif
 
