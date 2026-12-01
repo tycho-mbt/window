@@ -28,7 +28,14 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
+#ifdef TYCHO_GAMEACTIVITY
+// androidx.games GameActivity host (M3 evolution): same tycho_win_* ABI, but the
+// glue buffers input (motion/key event arrays) instead of an AInputEvent callback.
+#include "game-activity/native_app_glue/android_native_app_glue.h"
+#include "game-activity/GameActivity.h"
+#else
 #include "android/android_native_app_glue.h"
+#endif
 
 #define TYCHO_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "tycho", __VA_ARGS__)
 
@@ -71,6 +78,10 @@ static void window_size(int32_t *w, int32_t *h) {
 
 // ---------------------------------------------------------------- lifecycle
 
+#ifdef TYCHO_GAMEACTIVITY
+static void tycho_ga_process_input(struct android_app *app);
+#endif
+
 // The glue registers its poll sources with callback=NULL, so ALooper_pollOnce
 // hands the source back in outData and the app must dispatch it itself.
 static int pump_looper(int timeout_ms) {
@@ -80,6 +91,9 @@ static int pump_looper(int timeout_ms) {
     struct android_poll_source *src = (struct android_poll_source *)data;
     src->process(g_app, src);
   }
+#ifdef TYCHO_GAMEACTIVITY
+  if (g_app) tycho_ga_process_input(g_app);
+#endif
   return r;
 }
 
@@ -222,6 +236,74 @@ static int tycho_android_input(struct android_app *app, AInputEvent *event) {
   }
   return 0;
 }
+
+#ifdef TYCHO_GAMEACTIVITY
+// GameActivity delivers input through double-buffered event arrays rather than
+// an AInputEvent callback. Swap the buffer, translate each motion/key event into
+// the same plat event codes the NativeActivity path emits, then clear it.
+static void tycho_ga_process_input(struct android_app *app) {
+  struct android_input_buffer *buf = android_app_swap_input_buffers(app);
+  if (!buf) return;
+  for (uint64_t i = 0; i < buf->motionEventsCount; i++) {
+    GameActivityMotionEvent *e = &buf->motionEvents[i];
+    int32_t masked = e->action & AMOTION_EVENT_ACTION_MASK;
+    int32_t idx = (e->action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >>
+                  AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
+    uint32_t count = e->pointerCount;
+    switch (masked) {
+    case AMOTION_EVENT_ACTION_DOWN:
+    case AMOTION_EVENT_ACTION_POINTER_DOWN: {
+      int32_t id = e->pointers[idx].id;
+      int32_t x = (int32_t)e->pointers[idx].axisValues[0];
+      int32_t y = (int32_t)e->pointers[idx].axisValues[1];
+      push_event(15, id, x, y);
+      if (id == 0) push_event(6, 1, x, y);
+      break;
+    }
+    case AMOTION_EVENT_ACTION_MOVE:
+      for (uint32_t p = 0; p < count; p++) {
+        int32_t id = e->pointers[p].id;
+        int32_t x = (int32_t)e->pointers[p].axisValues[0];
+        int32_t y = (int32_t)e->pointers[p].axisValues[1];
+        push_event(16, id, x, y);
+        if (id == 0) push_event(5, x, y, 0);
+      }
+      break;
+    case AMOTION_EVENT_ACTION_UP:
+    case AMOTION_EVENT_ACTION_POINTER_UP:
+    case AMOTION_EVENT_ACTION_CANCEL: {
+      int32_t id = e->pointers[idx].id;
+      int32_t x = (int32_t)e->pointers[idx].axisValues[0];
+      int32_t y = (int32_t)e->pointers[idx].axisValues[1];
+      push_event(17, id, x, y);
+      if (id == 0) push_event(7, 1, x, y);
+      break;
+    }
+    default:
+      break;
+    }
+  }
+  android_app_clear_motion_events(buf);
+  for (uint64_t i = 0; i < buf->keyEventsCount; i++) {
+    GameActivityKeyEvent *e = &buf->keyEvents[i];
+    int32_t sym = keysym_of(e->keyCode);
+    int32_t mods = 0;
+    if (e->modifiers & (AMETA_SHIFT_ON | AMETA_SHIFT_LEFT_ON | AMETA_SHIFT_RIGHT_ON))
+      mods |= 1;
+    if (e->modifiers & (AMETA_CTRL_ON | AMETA_CTRL_LEFT_ON | AMETA_CTRL_RIGHT_ON))
+      mods |= 4;
+    if (e->modifiers & (AMETA_ALT_ON | AMETA_ALT_LEFT_ON | AMETA_ALT_RIGHT_ON))
+      mods |= 8;
+    if (e->modifiers & (AMETA_META_ON | AMETA_META_LEFT_ON | AMETA_META_RIGHT_ON))
+      mods |= 64;
+    if (e->action == AKEY_EVENT_ACTION_DOWN)
+      push_event(3, sym, mods, 0);
+    else if (e->action == AKEY_EVENT_ACTION_UP)
+      push_event(4, sym, mods, 0);
+  }
+  android_app_clear_key_events(buf);
+}
+#endif
 
 // ---------------------------------------------------------------- tycho_win_*
 
@@ -446,7 +528,9 @@ void android_main(struct android_app *app) {
   g_app = app;
   g_start_time = now_sec();
   app->onAppCmd = tycho_android_cmd;
+#ifndef TYCHO_GAMEACTIVITY
   app->onInputEvent = tycho_android_input;
+#endif
   // An APK's stdout is /dev/null; route MoonBit println to the app's internal
   // storage so `adb shell run-as <pkg> cat files/stdout.log` can verify the
   // example contract (OK/FAIL lines).
@@ -479,7 +563,11 @@ void android_main(struct android_app *app) {
   char *argv[] = {"tycho", NULL};
   main(1, argv);
   TYCHO_LOGI("android_main: MoonBit main returned");
+#ifdef TYCHO_GAMEACTIVITY
+  if (app->activity) GameActivity_finish(app->activity);
+#else
   if (app->activity) ANativeActivity_finish(app->activity);
+#endif
 }
 
 #endif // __ANDROID__
