@@ -239,6 +239,12 @@ MOONBIT_FFI_EXPORT void tycho_win_wait_events(int32_t timeout_ms) {
   nanosleep(&ts, NULL);
 }
 
+// Desktop vsync comes from a FIFO present; the AChoreographer-based frame
+// pacing is Android-only, so `@plat.wait_frame()` is a no-op here. Without
+// this the symbol is only defined by window_android.c, so any Linux desktop
+// example that yields through `@app.next_frame` fails to link.
+MOONBIT_FFI_EXPORT void tycho_win_wait_frame(void) {}
+
 #elif !defined(_WIN32) && !defined(__APPLE__) && !defined(__ANDROID__)
 MOONBIT_FFI_EXPORT int32_t tycho_win_init(void) { return 0; }
 MOONBIT_FFI_EXPORT void tycho_win_terminate(void) {}
