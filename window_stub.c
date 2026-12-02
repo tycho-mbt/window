@@ -239,12 +239,6 @@ MOONBIT_FFI_EXPORT void tycho_win_wait_events(int32_t timeout_ms) {
   nanosleep(&ts, NULL);
 }
 
-// Desktop vsync comes from a FIFO present; the AChoreographer-based frame
-// pacing is Android-only, so `@plat.wait_frame()` is a no-op here. Without
-// this the symbol is only defined by window_android.c, so any Linux desktop
-// example that yields through `@app.next_frame` fails to link.
-MOONBIT_FFI_EXPORT void tycho_win_wait_frame(void) {}
-
 #elif !defined(_WIN32) && !defined(__APPLE__) && !defined(__ANDROID__)
 MOONBIT_FFI_EXPORT int32_t tycho_win_init(void) { return 0; }
 MOONBIT_FFI_EXPORT void tycho_win_terminate(void) {}
@@ -280,9 +274,15 @@ MOONBIT_FFI_EXPORT void tycho_win_set_bg_color(uint64_t p, int32_t r, int32_t g,
 MOONBIT_FFI_EXPORT int32_t tycho_win_has_pending_sync(uint64_t p) { (void)p; return 0; }
 MOONBIT_FFI_EXPORT void tycho_win_finish_sync(uint64_t p) { (void)p; }
 MOONBIT_FFI_EXPORT void tycho_win_wait_events(int32_t timeout_ms) { (void)timeout_ms; }
-MOONBIT_FFI_EXPORT void tycho_win_wait_frame(void) {}
 MOONBIT_FFI_EXPORT double tycho_win_refresh_rate(void) { return 60.0; }
 MOONBIT_FFI_EXPORT int32_t tycho_win_is_wayland(void) { return 0; }
+#endif
+
+// Desktop vsync comes from a FIFO present; the AChoreographer-based frame
+// pacing is Android-only, so `@plat.wait_frame()` is a no-op on every desktop
+// OS (Linux, macOS, Windows).
+#if !defined(__ANDROID__)
+MOONBIT_FFI_EXPORT void tycho_win_wait_frame(void) {}
 #endif
 
 // ABI-matched WSI Vk*SurfaceCreateInfo* constructors (compile cleanly on every
