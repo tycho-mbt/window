@@ -36,9 +36,13 @@ pub const KEY_C : Int32 = 0x0063
 
 pub const KEY_D : Int32 = 0x0064
 
+pub const KEY_DELETE : Int32 = 0xffff
+
 pub const KEY_DOWN : Int32 = 0xff54
 
 pub const KEY_E : Int32 = 0x0065
+
+pub const KEY_END : Int32 = 0xff57
 
 pub const KEY_ESCAPE : Int32 = 0xff1b
 
@@ -72,7 +76,11 @@ pub const KEY_G : Int32 = 0x0067
 
 pub const KEY_H : Int32 = 0x0068
 
+pub const KEY_HOME : Int32 = 0xff50
+
 pub const KEY_I : Int32 = 0x0069
+
+pub const KEY_INSERT : Int32 = 0xff63
 
 pub const KEY_J : Int32 = 0x006a
 
@@ -95,6 +103,10 @@ pub const KEY_N : Int32 = 0x006e
 pub const KEY_O : Int32 = 0x006f
 
 pub const KEY_P : Int32 = 0x0070
+
+pub const KEY_PAGEDOWN : Int32 = 0xff56
+
+pub const KEY_PAGEUP : Int32 = 0xff55
 
 pub const KEY_Q : Int32 = 0x0071
 
@@ -171,6 +183,8 @@ pub fn platform() -> Platform
 pub fn poll() -> Unit
 
 pub fn poll_events(UInt64) -> Array[Event]
+
+pub fn poll_events_into(UInt64, Array[Event]) -> Unit
 
 pub fn refresh_rate() -> Double
 
@@ -372,6 +386,7 @@ pub fn Window::mouse_pos(Self) -> (Double, Double)
 pub fn Window::native_handle(Self) -> UInt64
 pub fn Window::new(WindowDesc) -> Self raise WindowError
 pub fn Window::poll_events(Self) -> Array[Event]
+pub fn Window::poll_events_into(Self, Array[Event]) -> Unit
 pub fn Window::set_bg_color(Self, Int32, Int32, Int32) -> Unit
 pub fn Window::set_clipboard_text(Self, String) -> Unit
 pub fn Window::set_cursor_mode(Self, CursorMode) -> Unit

@@ -1,6 +1,20 @@
 // Tycho windowing: thin pure-MoonBit native window + Vulkan WSI surface wrapper.
 // On Linux, backed directly by Xlib (libX11) — zero GLFW dependency.
 // Users call @win.* and never write C or X11/WSI boilerplate.
+//
+// Layering (see roadmap/adr-005-module-architecture.md, decision D3):
+//
+//   * this package is the *native backend*: it owns the OS window, the raw
+//     `[kind, a, b, c]` event queue, and the handle-passing stubs that WSI
+//     needs. It compiles on native targets only;
+//   * `laplaceliu/tycho_plat` is the typed, target-independent layer on top of
+//     it (`KeyCode` / `Modifiers` / `Event` / `Window`), including the mobile
+//     touch and lifecycle variants this enum does not model;
+//   * `laplaceliu/tycho_window/wsi` turns a handle into a `VkSurfaceKHR`.
+//
+// The duplicated enums and the free `UInt64` functions below are kept for
+// source compatibility with hosts that predate `tycho_plat`; new code should
+// prefer `tycho_plat`.
 
 extern "c" fn win_init_ffi() -> Int32 = "tycho_win_init"
 
@@ -69,21 +83,13 @@ extern "c" fn win_refresh_rate_ffi() -> Double = "tycho_win_refresh_rate"
 
 extern "c" fn win_is_wayland_ffi() -> Int32 = "tycho_win_is_wayland"
 
-extern "c" fn xlib_surface_ci_new_ffi(dpy : UInt64, win : UInt64) -> UInt64 = "tycho_xlib_surface_ci_new"
+// The `Vk*SurfaceCreateInfo*` constructors live in `wsi/wsi.mbt`: window is a
+// pure window backend and must not carry (or link) Vulkan surface glue it never
+// calls itself.
+#borrow(out)
+extern "c" fn win_next_events_ffi(win : UInt64, out : FixedArray[Int32], max_events : Int32) -> Int32 = "tycho_win_next_events"
 
-extern "c" fn xlib_surface_ci_free_ffi(p : UInt64) = "tycho_xlib_surface_ci_free"
-
-extern "c" fn wl_surface_ci_new_ffi(dpy : UInt64, surf : UInt64) -> UInt64 = "tycho_wl_surface_ci_new"
-
-extern "c" fn wl_surface_ci_free_ffi(p : UInt64) = "tycho_wl_surface_ci_free"
-
-extern "c" fn win32_surface_ci_new_ffi(hinst : UInt64, hwnd : UInt64) -> UInt64 = "tycho_win32_surface_ci_new"
-
-extern "c" fn win32_surface_ci_free_ffi(p : UInt64) = "tycho_win32_surface_ci_free"
-
-extern "c" fn metal_surface_ci_new_ffi(layer : UInt64) -> UInt64 = "tycho_metal_surface_ci_new"
-
-extern "c" fn metal_surface_ci_free_ffi(p : UInt64) = "tycho_metal_surface_ci_free"
+extern "c" fn win_event_text_ffi(win : UInt64, off : Int32, len : Int32) -> String = "tycho_win_event_text"
 
 // C-string marshalling for the stubs below. `tycho_vulkan` used to provide
 // these (`@vk.cstr` / `@vk.free_ptr` / `@vk.read_cstr`), which made the window
@@ -135,6 +141,24 @@ pub const KEY_RIGHT : Int = 0xff53
 
 ///|
 pub const KEY_DOWN : Int = 0xff54
+
+///|
+pub const KEY_HOME : Int = 0xff50
+
+///|
+pub const KEY_END : Int = 0xff57
+
+///|
+pub const KEY_PAGEUP : Int = 0xff55
+
+///|
+pub const KEY_PAGEDOWN : Int = 0xff56
+
+///|
+pub const KEY_INSERT : Int = 0xff63
+
+///|
+pub const KEY_DELETE : Int = 0xffff
 
 ///|
 pub const KEY_0 : Int = 0x0030
@@ -662,7 +686,12 @@ pub fn terminate() -> Unit {
 
 ///|
 pub fn create(w : Int, h : Int, title : String) -> UInt64 {
-  win_create_ffi(w, h, cstr(title))
+  // The backend copies the title into its own storage; the C string is ours to
+  // free (this used to leak one allocation per window).
+  let s = cstr(title)
+  let handle = win_create_ffi(w, h, s)
+  free_cstr(s)
+  handle
 }
 
 ///|
@@ -840,6 +869,13 @@ pub fn Window::poll_events(self : Window) -> Array[Event] {
 }
 
 ///|
+/// Allocation-free variant for render loops: appends to `out` instead of
+/// returning a fresh `Array[Event]`.
+pub fn Window::poll_events_into(self : Window, out : Array[Event]) -> Unit {
+  poll_events_into(self.handle, out)
+}
+
+///|
 pub fn should_close(win : UInt64) -> Int32 {
   win_should_close_ffi(win)
 }
@@ -984,7 +1020,10 @@ pub fn wait_frame() -> Unit {
 }
 
 ///|
-/// Display refresh rate in Hz (Android AChoreographer-measured; 60 elsewhere).
+/// Display refresh rate in Hz, measured from the platform where possible:
+/// `AChoreographer` on Android, `wl_output.mode` on Wayland, XRandR on X11,
+/// `EnumDisplaySettingsW` on Windows and `NSScreen.maximumFramesPerSecond` on
+/// macOS. Falls back to 60 Hz when the platform cannot report one.
 pub fn refresh_rate() -> Double {
   win_refresh_rate_ffi()
 }
@@ -1005,34 +1044,50 @@ pub fn poll() -> Unit {
 }
 
 ///|
-fn event_from_code(kind : Int, a : Int, b : Int, c : Int) -> Event {
-  match kind {
-    1 => Event::CloseRequested
-    2 => Event::Resized(a, b)
-    3 => Event::KeyDown(KeyCode::from_keysym(a), Modifiers::from_bits(b))
-    4 => Event::KeyUp(KeyCode::from_keysym(a), Modifiers::from_bits(b))
-    5 => Event::MouseMove(a, b)
-    6 => Event::MouseDown(MouseButton::from_index(a), b, c)
-    7 => Event::MouseUp(MouseButton::from_index(a), b, c)
-    8 => Event::MouseScroll(a, b)
-    9 => Event::FocusChanged(a != 0)
-    10 => {
-      let ch = Int::unsafe_to_char(a)
-      Event::TextInput(ch.to_string())
-    }
-    11 => {
-      let ch = Int::unsafe_to_char(a)
-      Event::ImePreedit(ch.to_string())
-    }
-    12 => Event::ImePreeditClear
-    13 => {
-      let ch = Int::unsafe_to_char(a)
-      Event::ImeCommit(ch.to_string())
-    }
-    14 => Event::ImeCancel
-    _ => Event::CloseRequested
+/// Decodes the payload of a text-carrying event.
+///
+/// `c == 1` means `(a, b)` is an `(offset, length)` slice of the backend's
+/// per-window UTF-8 pool, which is how a whole IME preedit or commit string
+/// travels as a single event. Anything else is the legacy inline encoding: one
+/// BMP code point in `a`.
+fn text_from_code(win : UInt64, a : Int, b : Int, c : Int) -> String {
+  if c == 1 {
+    win_event_text_ffi(win, a, b)
+  } else {
+    Int::unsafe_to_char(a).to_string()
   }
 }
+
+///|
+/// Decodes one `[kind, a, b, c]` packet, or `None` for a code this layer does
+/// not model.
+///
+/// Unknown codes are *not* close requests. Android emits `15..21` (touch and
+/// lifecycle) and the desktop backends can grow new codes; the old catch-all
+/// turned the first touch into a window teardown.
+fn event_from_code(win : UInt64, kind : Int, a : Int, b : Int, c : Int) -> Event? {
+  match kind {
+    1 => Some(Event::CloseRequested)
+    2 => Some(Event::Resized(a, b))
+    3 => Some(Event::KeyDown(KeyCode::from_keysym(a), Modifiers::from_bits(b)))
+    4 => Some(Event::KeyUp(KeyCode::from_keysym(a), Modifiers::from_bits(b)))
+    5 => Some(Event::MouseMove(a, b))
+    6 => Some(Event::MouseDown(MouseButton::from_index(a), b, c))
+    7 => Some(Event::MouseUp(MouseButton::from_index(a), b, c))
+    8 => Some(Event::MouseScroll(a, b))
+    9 => Some(Event::FocusChanged(a != 0))
+    10 => Some(Event::TextInput(text_from_code(win, a, b, c)))
+    11 => Some(Event::ImePreedit(text_from_code(win, a, b, c)))
+    12 => Some(Event::ImePreeditClear)
+    13 => Some(Event::ImeCommit(text_from_code(win, a, b, c)))
+    14 => Some(Event::ImeCancel)
+    _ => None
+  }
+}
+
+///|
+/// How many events one `tycho_win_next_events` call copies at most.
+const EVENT_BATCH : Int = 32
 
 ///|
 /// Raw event fetch for the platform backend layer: fills `out4` with
@@ -1044,19 +1099,42 @@ pub fn next_event_raw(win : UInt64, out4 : FixedArray[Int32]) -> Bool {
 }
 
 ///|
-pub fn poll_events(win : UInt64) -> Array[Event] {
+/// Pumps the platform queue and appends every decoded event to `out`.
+///
+/// Preferred over `poll_events` in a render loop: the caller keeps the array (so
+/// its capacity is reused across frames) and the backend copies up to
+/// `EVENT_BATCH` packets per FFI crossing instead of one per event.
+pub fn poll_events_into(win : UInt64, out : Array[Event]) -> Unit {
   win_poll_ffi()
-  let out : Array[Event] = []
-  let buf : FixedArray[Int32] = FixedArray::make(4, (0 : Int32))
-  while win_next_event_ffi(win, buf) != 0 {
-    let ev = event_from_code(
-      buf[0].to_int(),
-      buf[1].to_int(),
-      buf[2].to_int(),
-      buf[3].to_int(),
-    )
-    out.push(ev)
+  let buf : FixedArray[Int32] = FixedArray::make(4 * EVENT_BATCH, (0 : Int32))
+  while true {
+    let n = win_next_events_ffi(win, buf, EVENT_BATCH).to_int()
+    if n <= 0 {
+      break
+    }
+    let mut i = 0
+    while i < n {
+      let k = i * 4
+      match
+        event_from_code(
+          win,
+          buf[k].to_int(),
+          buf[k + 1].to_int(),
+          buf[k + 2].to_int(),
+          buf[k + 3].to_int(),
+        ) {
+        Some(ev) => out.push(ev)
+        None => ()
+      }
+      i = i + 1
+    }
   }
+}
+
+///|
+pub fn poll_events(win : UInt64) -> Array[Event] {
+  let out : Array[Event] = []
+  poll_events_into(win, out)
   out
 }
 
