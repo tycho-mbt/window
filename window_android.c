@@ -12,6 +12,10 @@
 #if defined(__ANDROID__)
 
 #include "moonbit.h"
+// Android needs more room than desktop: one finger drag produces a touch *and*
+// a mouse event pair per frame.
+#define TYCHO_EVENT_CAPACITY 256
+#include "window_common.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,19 +49,34 @@ static int g_should_close = 0;
 static double g_start_time = 0.0;
 
 // Single-producer/single-consumer event ring, all on the native thread.
-#define TYCHO_EV_CAP 256
-static int32_t g_events[TYCHO_EV_CAP][4];
-static int g_ev_head = 0; // next write
-static int g_ev_tail = 0; // next read
+// The shared ring coalesces moves/resizes and -- unlike the old plain overwrite
+// -- never evicts a lifecycle event (SurfaceDestroyed/AppSuspended) to make
+// room for input.
+static TychoEventRing g_ev;
+
+// Pointer state, mirrored from the touch stream so mouse_pos()/is_mouse_down()
+// answer something instead of the hard-coded 0 the stubs used to return.
+static double g_mouse_x = 0.0;
+static double g_mouse_y = 0.0;
+static uint32_t g_mouse_buttons = 0;
+static int g_resized = 0;
+static int32_t g_last_w = 0;
+static int32_t g_last_h = 0;
 
 static void push_event(int32_t kind, int32_t a, int32_t b, int32_t c) {
-  int next = (g_ev_head + 1) % TYCHO_EV_CAP;
-  if (next == g_ev_tail) return; // full: drop (256 events/frame is ample)
-  g_events[g_ev_head][0] = kind;
-  g_events[g_ev_head][1] = a;
-  g_events[g_ev_head][2] = b;
-  g_events[g_ev_head][3] = c;
-  g_ev_head = next;
+  tycho_ring_push(&g_ev, kind, a, b, c);
+}
+
+// Only reports a resize when the surface size actually changed: CONFIG_CHANGED
+// fires for unrelated configuration (keyboard, locale) and used to queue a
+// Resized event every time.
+static void push_resized(int32_t w, int32_t h) {
+  if (w <= 0 || h <= 0) return;
+  if (w == g_last_w && h == g_last_h) return;
+  g_last_w = w;
+  g_last_h = h;
+  g_resized = 1;
+  push_event(TYCHO_EV_RESIZED, w, h, 0);
 }
 
 static double now_sec(void) {
@@ -81,6 +100,9 @@ static void window_size(int32_t *w, int32_t *h) {
 #ifdef TYCHO_GAMEACTIVITY
 static void tycho_ga_process_input(struct android_app *app);
 #endif
+
+// AChoreographer clock control (defined with the vsync thread below).
+static void tycho_choreo_set_paused(int paused);
 
 // The glue registers its poll sources with callback=NULL, so ALooper_pollOnce
 // hands the source back in outData and the app must dispatch it itself.
@@ -107,13 +129,16 @@ static void tycho_android_cmd(struct android_app *app, int32_t cmd) {
       g_window = app->window;
       window_size(&w, &h);
       TYCHO_LOGI("surface created %dx%d", w, h);
-      push_event(18, 0, 0, 0); // SurfaceCreated
-      push_event(2, w, h, 0);  // Resized
+      push_event(TYCHO_EV_SURFACE_CREATED, 0, 0, 0);
+      // A new surface always reports its size, even if it matches the old one.
+      g_last_w = 0;
+      g_last_h = 0;
+      push_resized(w, h);
     }
     break;
   case APP_CMD_TERM_WINDOW:
     TYCHO_LOGI("surface destroyed");
-    push_event(19, 0, 0, 0); // SurfaceDestroyed
+    push_event(TYCHO_EV_SURFACE_DESTROYED, 0, 0, 0);
     if (g_window) {
       ANativeWindow_release(g_window);
       g_window = NULL;
@@ -123,19 +148,24 @@ static void tycho_android_cmd(struct android_app *app, int32_t cmd) {
   case APP_CMD_CONTENT_RECT_CHANGED:
   case APP_CMD_CONFIG_CHANGED:
     window_size(&w, &h);
-    push_event(2, w, h, 0); // Resized
+    push_resized(w, h);
     break;
   case APP_CMD_STOP:
   case APP_CMD_PAUSE:
+    // Stop waking up for vsync while the app is in the background.
+    tycho_choreo_set_paused(1);
+    push_event(TYCHO_EV_APP_SUSPENDED, 0, 0, 0);
+    break;
   case APP_CMD_SAVE_STATE:
-    push_event(20, 0, 0, 0); // AppSuspended
+    push_event(TYCHO_EV_APP_SUSPENDED, 0, 0, 0);
     break;
   case APP_CMD_START:
   case APP_CMD_RESUME:
-    push_event(21, 0, 0, 0); // AppResumed
+    tycho_choreo_set_paused(0);
+    push_event(TYCHO_EV_APP_RESUMED, 0, 0, 0);
     break;
   case APP_CMD_DESTROY:
-    push_event(1, 0, 0, 0); // CloseRequested
+    push_event(TYCHO_EV_CLOSE, 0, 0, 0);
     g_should_close = 1;
     break;
   default:
@@ -184,10 +214,15 @@ static int tycho_android_input(struct android_app *app, AInputEvent *event) {
       int32_t id = AMotionEvent_getPointerId(event, idx);
       int32_t x = (int32_t)AMotionEvent_getX(event, idx);
       int32_t y = (int32_t)AMotionEvent_getY(event, idx);
-      push_event(15, id, x, y);
+      push_event(TYCHO_EV_TOUCH_DOWN, id, x, y);
       // Primary-pointer mouse compatibility: camera/gesture scenes consume
       // mouse events, so a one-finger drag also reads as a left-button drag.
-      if (id == 0) push_event(6, 1, x, y); // MouseDown(Left, x, y)
+      if (id == 0) {
+        g_mouse_x = (double)x;
+        g_mouse_y = (double)y;
+        g_mouse_buttons |= (1u << 1);
+        push_event(TYCHO_EV_MOUSE_DOWN, 1, x, y);
+      }
       break;
     }
     case AMOTION_EVENT_ACTION_MOVE:
@@ -195,8 +230,12 @@ static int tycho_android_input(struct android_app *app, AInputEvent *event) {
         int32_t id = AMotionEvent_getPointerId(event, i);
         int32_t x = (int32_t)AMotionEvent_getX(event, i);
         int32_t y = (int32_t)AMotionEvent_getY(event, i);
-        push_event(16, id, x, y);
-        if (id == 0) push_event(5, x, y, 0); // MouseMove(x, y)
+        push_event(TYCHO_EV_TOUCH_MOVE, id, x, y);
+        if (id == 0) {
+          g_mouse_x = (double)x;
+          g_mouse_y = (double)y;
+          push_event(TYCHO_EV_MOUSE_MOVE, x, y, 0);
+        }
       }
       break;
     case AMOTION_EVENT_ACTION_UP:
@@ -205,8 +244,13 @@ static int tycho_android_input(struct android_app *app, AInputEvent *event) {
       int32_t id = AMotionEvent_getPointerId(event, idx);
       int32_t x = (int32_t)AMotionEvent_getX(event, idx);
       int32_t y = (int32_t)AMotionEvent_getY(event, idx);
-      push_event(17, id, x, y);
-      if (id == 0) push_event(7, 1, x, y); // MouseUp(Left, x, y)
+      push_event(TYCHO_EV_TOUCH_UP, id, x, y);
+      if (id == 0) {
+        g_mouse_x = (double)x;
+        g_mouse_y = (double)y;
+        g_mouse_buttons &= ~(1u << 1);
+        push_event(TYCHO_EV_MOUSE_UP, 1, x, y);
+      }
       break;
     }
     default:
@@ -228,9 +272,9 @@ static int tycho_android_input(struct android_app *app, AInputEvent *event) {
     if (meta & (AMETA_META_ON | AMETA_META_LEFT_ON | AMETA_META_RIGHT_ON))
       mods |= 64;
     if (action == AKEY_EVENT_ACTION_DOWN)
-      push_event(3, sym, mods, 0);
+      push_event(TYCHO_EV_KEY_DOWN, sym, mods, 0);
     else if (action == AKEY_EVENT_ACTION_UP)
-      push_event(4, sym, mods, 0);
+      push_event(TYCHO_EV_KEY_UP, sym, mods, 0);
     // Let the system handle BACK etc. unless the app consumes it.
     return 0;
   }
@@ -256,8 +300,13 @@ static void tycho_ga_process_input(struct android_app *app) {
       int32_t id = e->pointers[idx].id;
       int32_t x = (int32_t)e->pointers[idx].axisValues[0];
       int32_t y = (int32_t)e->pointers[idx].axisValues[1];
-      push_event(15, id, x, y);
-      if (id == 0) push_event(6, 1, x, y);
+      push_event(TYCHO_EV_TOUCH_DOWN, id, x, y);
+      if (id == 0) {
+        g_mouse_x = (double)x;
+        g_mouse_y = (double)y;
+        g_mouse_buttons |= (1u << 1);
+        push_event(TYCHO_EV_MOUSE_DOWN, 1, x, y);
+      }
       break;
     }
     case AMOTION_EVENT_ACTION_MOVE:
@@ -265,8 +314,12 @@ static void tycho_ga_process_input(struct android_app *app) {
         int32_t id = e->pointers[p].id;
         int32_t x = (int32_t)e->pointers[p].axisValues[0];
         int32_t y = (int32_t)e->pointers[p].axisValues[1];
-        push_event(16, id, x, y);
-        if (id == 0) push_event(5, x, y, 0);
+        push_event(TYCHO_EV_TOUCH_MOVE, id, x, y);
+        if (id == 0) {
+          g_mouse_x = (double)x;
+          g_mouse_y = (double)y;
+          push_event(TYCHO_EV_MOUSE_MOVE, x, y, 0);
+        }
       }
       break;
     case AMOTION_EVENT_ACTION_UP:
@@ -275,8 +328,13 @@ static void tycho_ga_process_input(struct android_app *app) {
       int32_t id = e->pointers[idx].id;
       int32_t x = (int32_t)e->pointers[idx].axisValues[0];
       int32_t y = (int32_t)e->pointers[idx].axisValues[1];
-      push_event(17, id, x, y);
-      if (id == 0) push_event(7, 1, x, y);
+      push_event(TYCHO_EV_TOUCH_UP, id, x, y);
+      if (id == 0) {
+        g_mouse_x = (double)x;
+        g_mouse_y = (double)y;
+        g_mouse_buttons &= ~(1u << 1);
+        push_event(TYCHO_EV_MOUSE_UP, 1, x, y);
+      }
       break;
     }
     default:
@@ -297,9 +355,9 @@ static void tycho_ga_process_input(struct android_app *app) {
     if (e->modifiers & (AMETA_META_ON | AMETA_META_LEFT_ON | AMETA_META_RIGHT_ON))
       mods |= 64;
     if (e->action == AKEY_EVENT_ACTION_DOWN)
-      push_event(3, sym, mods, 0);
+      push_event(TYCHO_EV_KEY_DOWN, sym, mods, 0);
     else if (e->action == AKEY_EVENT_ACTION_UP)
-      push_event(4, sym, mods, 0);
+      push_event(TYCHO_EV_KEY_UP, sym, mods, 0);
   }
   android_app_clear_key_events(buf);
 }
@@ -351,18 +409,31 @@ MOONBIT_FFI_EXPORT int32_t tycho_win_height(uint64_t p) {
 
 MOONBIT_FFI_EXPORT int32_t tycho_win_take_resized(uint64_t p) {
   (void)p;
-  return 0; // resize arrives as a Resized event; sync_size re-queries size
+  {
+    // Matches the desktop backends: report and clear. The Resized event still
+    // arrives separately; this is the cheap poll used by the swapchain path.
+    int32_t r = g_resized;
+    g_resized = 0;
+    return r;
+  }
 }
 
 MOONBIT_FFI_EXPORT void tycho_win_set_title(uint64_t p, uint64_t t) {
   (void)p; (void)t;
 }
 
-MOONBIT_FFI_EXPORT double tycho_win_mouse_x(uint64_t p) { (void)p; return 0.0; }
-MOONBIT_FFI_EXPORT double tycho_win_mouse_y(uint64_t p) { (void)p; return 0.0; }
+MOONBIT_FFI_EXPORT double tycho_win_mouse_x(uint64_t p) {
+  (void)p;
+  return g_mouse_x;
+}
+MOONBIT_FFI_EXPORT double tycho_win_mouse_y(uint64_t p) {
+  (void)p;
+  return g_mouse_y;
+}
 MOONBIT_FFI_EXPORT int32_t tycho_win_mouse_button(uint64_t p, int32_t b) {
-  (void)p; (void)b;
-  return 0;
+  (void)p;
+  if (b < 1 || b >= 32) return 0;
+  return (g_mouse_buttons & (1u << (uint32_t)b)) ? 1 : 0;
 }
 
 MOONBIT_FFI_EXPORT void tycho_win_poll(void) {
@@ -374,13 +445,19 @@ MOONBIT_FFI_EXPORT void tycho_win_poll(void) {
 
 MOONBIT_FFI_EXPORT int32_t tycho_win_next_event(uint64_t p, int32_t *out4) {
   (void)p;
-  if (g_ev_tail == g_ev_head) return 0;
-  out4[0] = g_events[g_ev_tail][0];
-  out4[1] = g_events[g_ev_tail][1];
-  out4[2] = g_events[g_ev_tail][2];
-  out4[3] = g_events[g_ev_tail][3];
-  g_ev_tail = (g_ev_tail + 1) % TYCHO_EV_CAP;
-  return 1;
+  return tycho_ring_next(&g_ev, out4);
+}
+
+MOONBIT_FFI_EXPORT int32_t tycho_win_next_events(uint64_t p, int32_t *out,
+                                                 int32_t max_events) {
+  (void)p;
+  return tycho_ring_next_batch(&g_ev, out, max_events);
+}
+
+MOONBIT_FFI_EXPORT moonbit_string_t tycho_win_event_text(uint64_t p, int32_t off,
+                                                         int32_t len) {
+  (void)p;
+  return tycho_ring_text(&g_ev, off, len);
 }
 
 MOONBIT_FFI_EXPORT void tycho_win_wait_events(int32_t timeout_ms) {
@@ -455,31 +532,48 @@ MOONBIT_FFI_EXPORT void tycho_win_finish_sync(uint64_t p) { (void)p; }
 // via TYCHO_ANDROID_CHOREOGRAPHER=1 (FIFO present already vsync-locks by default).
 
 static AChoreographer *g_choreo = NULL;
+static ALooper *g_vsync_looper = NULL;
 static atomic_long g_vsync_ns = 0;
 static atomic_long g_period_ns = 16666667; // 60 Hz until measured
 static atomic_int g_choreo_ready = 0;
+static atomic_int g_choreo_paused = 1;
+static atomic_int g_vsync_pending = 0;
 static int g_choreo_enabled = 0;
 
 static void tycho_vsync_cb(long frameTimeNanos, void *data) {
   (void)data;
   long prev = atomic_load(&g_vsync_ns);
+  atomic_store(&g_vsync_pending, 0);
   if (prev > 0 && frameTimeNanos > prev) {
     long p = frameTimeNanos - prev;
     if (p > 1000000 && p < 100000000) atomic_store(&g_period_ns, p);
   }
   atomic_store(&g_vsync_ns, frameTimeNanos);
   atomic_store(&g_choreo_ready, 1);
-  if (g_choreo) AChoreographer_postFrameCallback(g_choreo, tycho_vsync_cb, NULL);
+  // Repost only while foregrounded; otherwise the thread blocks in its looper
+  // and the process stops waking up once per vsync in the background.
+  if (g_choreo && !atomic_load(&g_choreo_paused)) {
+    AChoreographer_postFrameCallback(g_choreo, tycho_vsync_cb, NULL);
+    atomic_store(&g_vsync_pending, 1);
+  }
 }
 
 static void *tycho_vsync_thread(void *arg) {
   (void)arg;
   ALooper_prepare(0);
+  g_vsync_looper = ALooper_forThread();
   g_choreo = AChoreographer_getInstance();
   if (g_choreo) {
     AChoreographer_postFrameCallback(g_choreo, tycho_vsync_cb, NULL);
+    atomic_store(&g_vsync_pending, 1);
     for (;;) {
       ALooper_pollOnce(-1, NULL, NULL, NULL);
+      // Resuming wakes the looper; restart the callback chain here (posting from
+      // another thread would deliver it on that thread's looper instead).
+      if (!atomic_load(&g_choreo_paused) && !atomic_load(&g_vsync_pending)) {
+        AChoreographer_postFrameCallback(g_choreo, tycho_vsync_cb, NULL);
+        atomic_store(&g_vsync_pending, 1);
+      }
     }
   }
   return NULL;
@@ -488,25 +582,43 @@ static void *tycho_vsync_thread(void *arg) {
 static void tycho_choreo_start(void) {
   if (g_choreo_enabled) return;
   g_choreo_enabled = 1;
+  atomic_store(&g_choreo_paused, 0);
   pthread_t tid;
   pthread_create(&tid, NULL, tycho_vsync_thread, NULL);
   pthread_detach(tid);
   TYCHO_LOGI("AChoreographer vsync clock started");
 }
 
+static void tycho_choreo_set_paused(int paused) {
+  if (!g_choreo_enabled) return;
+  if (atomic_load(&g_choreo_paused) == (paused ? 1 : 0)) return;
+  atomic_store(&g_choreo_paused, paused ? 1 : 0);
+  if (!paused && g_vsync_looper) ALooper_wake(g_vsync_looper);
+}
+
 // Sleep until the next vsync boundary tracked by the choreographer thread.
 MOONBIT_FFI_EXPORT void tycho_win_wait_frame(void) {
-  if (!g_choreo_enabled || !atomic_load(&g_choreo_ready)) return;
-  long period = atomic_load(&g_period_ns);
-  long last = atomic_load(&g_vsync_ns);
+  long period;
+  long last;
+  long now;
+  long next;
+  long delay;
   struct timespec ts;
+  if (!g_choreo_enabled || atomic_load(&g_choreo_paused) ||
+      !atomic_load(&g_choreo_ready)) {
+    return;
+  }
+  period = atomic_load(&g_period_ns);
+  last = atomic_load(&g_vsync_ns);
   clock_gettime(CLOCK_MONOTONIC, &ts);
-  long now = (long)ts.tv_sec * 1000000000L + ts.tv_nsec;
-  long next = last + period;
+  now = (long)ts.tv_sec * 1000000000L + ts.tv_nsec;
+  next = last + period;
   while (next <= now) next += period;
-  long delay = next - now;
+  delay = next - now;
   if (delay > 0 && delay < period) {
-    struct timespec req = {delay / 1000000000L, delay % 1000000000L};
+    struct timespec req;
+    req.tv_sec = delay / 1000000000L;
+    req.tv_nsec = delay % 1000000000L;
     nanosleep(&req, NULL);
   }
 }
@@ -517,6 +629,52 @@ MOONBIT_FFI_EXPORT double tycho_win_refresh_rate(void) {
 }
 
 // ---------------------------------------------------------------- entry point
+
+// ---------------------------------------------------------------------------
+// Harness hook
+//
+// Redirecting stdout into internal storage, capping the frame budget and
+// picking a screenshot path is *test harness* policy, not windowing. It sits
+// behind a weak symbol so an application (or an example) can replace it by
+// defining its own `tycho_android_harness_configure`, and `TYCHO_ANDROID_HARNESS=0`
+// turns the default off entirely.
+// ---------------------------------------------------------------------------
+#if !defined(TYCHO_ANDROID_HARNESS)
+#define TYCHO_ANDROID_HARNESS 1
+#endif
+
+#if TYCHO_ANDROID_HARNESS
+__attribute__((weak)) void tycho_android_harness_configure(struct android_app *app) {
+  // An APK's stdout is /dev/null; route MoonBit println to the app's internal
+  // storage so `adb shell run-as <pkg> cat files/stdout.log` can verify the
+  // example contract (OK/FAIL lines).
+  if (app->activity && app->activity->internalDataPath) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/stdout.log", app->activity->internalDataPath);
+    if (freopen(path, "w", stdout)) setvbuf(stdout, NULL, _IOLBF, 0);
+    snprintf(path, sizeof(path), "%s/stderr.log", app->activity->internalDataPath);
+    if (freopen(path, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
+  }
+  // APK runs are interactive by default: open the host surface and stop after a
+  // frame budget so automated runs self-terminate. adb-pushed executables never
+  // reach android_main, so they stay headless (no TYCHO_WINDOW).
+  setenv("TYCHO_WINDOW", "1", 1);
+  setenv("TYCHO_ANDROID", "1", 1);
+  if (!getenv("TYCHO_FRAMES")) setenv("TYCHO_FRAMES", "1800", 1);
+  // Default screenshot target inside the app's internal storage so APK runs
+  // produce a pullable PNG (adb shell run-as <pkg> cat files/screenshot.png).
+  if (!getenv("TYCHO_SCREENSHOT") && app->activity &&
+      app->activity->internalDataPath) {
+    char shot[512];
+    snprintf(shot, sizeof(shot), "%s/screenshot.png", app->activity->internalDataPath);
+    setenv("TYCHO_SCREENSHOT", shot, 1);
+  }
+}
+#else
+__attribute__((weak)) void tycho_android_harness_configure(struct android_app *app) {
+  (void)app;
+}
+#endif
 
 // Provided by the moon-generated link core (T main / T moonbit_main).
 extern int main(int argc, char **argv);
@@ -531,37 +689,13 @@ void android_main(struct android_app *app) {
 #ifndef TYCHO_GAMEACTIVITY
   app->onInputEvent = tycho_android_input;
 #endif
-  // An APK's stdout is /dev/null; route MoonBit println to the app's internal
-  // storage so `adb shell run-as <pkg> cat files/stdout.log` can verify the
-  // example contract (OK/FAIL lines).
-  if (app->activity && app->activity->internalDataPath) {
-    char path[512];
-    snprintf(path, sizeof(path), "%s/stdout.log",
-             app->activity->internalDataPath);
-    if (freopen(path, "w", stdout)) setvbuf(stdout, NULL, _IOLBF, 0);
-    snprintf(path, sizeof(path), "%s/stderr.log",
-             app->activity->internalDataPath);
-    if (freopen(path, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
-  }
-  // APK runs are interactive by default: open the host surface and stop after
-  // a frame budget so automated runs self-terminate. adb-pushed executables
-  // never reach android_main, so they stay headless (no TYCHO_WINDOW).
-  setenv("TYCHO_WINDOW", "1", 1);
-  setenv("TYCHO_ANDROID", "1", 1);
-  if (!getenv("TYCHO_FRAMES")) setenv("TYCHO_FRAMES", "1800", 1);
-  // Default screenshot target inside the app's internal storage so APK runs
-  // produce a pullable PNG (adb shell run-as <pkg> cat files/screenshot.png).
-  if (!getenv("TYCHO_SCREENSHOT") && app->activity &&
-      app->activity->internalDataPath) {
-    char shot[512];
-    snprintf(shot, sizeof(shot), "%s/screenshot.png",
-             app->activity->internalDataPath);
-    setenv("TYCHO_SCREENSHOT", shot, 1);
-  }
+  tycho_android_harness_configure(app);
   if (getenv("TYCHO_ANDROID_CHOREOGRAPHER")) tycho_choreo_start();
   TYCHO_LOGI("android_main: entering MoonBit main");
-  char *argv[] = {"tycho", NULL};
-  main(1, argv);
+  {
+    char *argv[] = {"tycho", NULL};
+    main(1, argv);
+  }
   TYCHO_LOGI("android_main: MoonBit main returned");
 #ifdef TYCHO_GAMEACTIVITY
   if (app->activity) GameActivity_finish(app->activity);
