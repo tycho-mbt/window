@@ -10,6 +10,10 @@ pub fn create_surface(@tycho_vulkan.VkInstance, UInt64) -> @tycho_vulkan.VkSurfa
 
 pub fn create_surface_from_handles(@tycho_vulkan.VkInstance, Int32, UInt64, UInt64) -> @tycho_vulkan.VkSurfaceKHR
 
+pub fn create_surface_from_handles_result(@tycho_vulkan.VkInstance, Int32, UInt64, UInt64) -> Result[@tycho_vulkan.VkSurfaceKHR, Int32]
+
+pub fn create_surface_result(@tycho_vulkan.VkInstance, UInt64) -> Result[@tycho_vulkan.VkSurfaceKHR, Int32]
+
 // Errors
 
 // Types and methods
