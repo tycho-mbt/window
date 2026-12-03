@@ -12,6 +12,7 @@
 // pointer-constraints and relative-pointer are written by hand from the
 // upstream (MIT-licensed) XML so wayland-scanner is not required.
 #include "moonbit.h"
+#include "window_common.h"
 #include <stdint.h>
 
 #if defined(__linux__)
@@ -23,7 +24,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#define TYCHO_WL_MAX_EVENTS 128
 #define TYCHO_WL_MAX_WINDOWS 16
 #define TYCHO_WL_MAX_OUTPUTS 8
 
@@ -81,6 +81,10 @@ static struct {
   const struct wl_interface *keyboard_iface;
   const struct wl_interface *output_iface;
   const struct wl_interface *shm_iface;
+  const struct wl_interface *data_device_manager_iface;
+  const struct wl_interface *data_device_iface;
+  const struct wl_interface *data_source_iface;
+  const struct wl_interface *data_offer_iface;
 } W;
 
 // libxkbcommon (optional: keysym translation honours the user's layout).
@@ -284,10 +288,6 @@ static const struct wl_interface zwp_relative_pointer_manager_iface = {
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
-typedef struct TychoWlEvent {
-  int32_t kind, a, b, c;
-} TychoWlEvent;
-
 typedef struct TychoWlWindow {
   struct wl_proxy *surface;
   struct wl_proxy *xdg_surface;
@@ -295,25 +295,28 @@ typedef struct TychoWlWindow {
   struct wl_proxy *decoration;
   struct wl_proxy *locked;
   int should_close;
+  // Logical (surface) size: this is what xdg_toplevel.configure speaks.
   int width, height;
   int pending_w, pending_h, pending_fs;
+  int scale; // buffer scale; width()/height() report logical * scale
   int resized;
   int configured;
   int focused;
   int cursor_mode; // 0=Normal, 1=Hidden, 2=Locked
+  int cursor_shape; // last requested CursorShape, -1 = unknown
   int fullscreen;
   struct wl_proxy *entered[TYCHO_WL_MAX_OUTPUTS];
   int n_entered;
   double mouse_x, mouse_y;
   uint32_t mouse_buttons;
-  TychoWlEvent events[TYCHO_WL_MAX_EVENTS];
-  int ev_head, ev_tail, ev_count;
+  TychoEventRing ev;
 } TychoWlWindow;
 
 typedef struct TychoWlOutput {
   struct wl_proxy *proxy;
   uint32_t name;
   int scale;
+  int refresh_mhz;
 } TychoWlOutput;
 
 static struct wl_display *g_wl = NULL;
@@ -324,53 +327,31 @@ static TychoWlWindow *g_ti_focus;
 static struct wl_proxy *g_pointer, *g_keyboard, *g_relative;
 static uint32_t g_seat_version = 1;
 static uint32_t g_pointer_serial = 0;
+// Last serial from any input event: wl_data_device.set_selection requires one.
+static uint32_t g_input_serial = 0;
 static TychoWlWindow *g_pointer_focus = NULL;
 static TychoWlWindow *g_keyboard_focus = NULL;
-static uint32_t g_xmods = 0; // X11-compatible modifier mask (Shift=1, Lock=2, Ctrl=4, Mod1=8)
+// X11-compatible modifier mask (Shift=1, Lock=2, Ctrl=4, Mod1/Alt=8, Mod4/Super=64)
+static uint32_t g_xmods = 0;
 static TychoWlWindow *g_wl_windows[TYCHO_WL_MAX_WINDOWS] = {0};
+// Fixed slots, never compacted: each output's listener gets `&g_outputs[i]` as
+// user_data, so moving entries would make later events write into the wrong
+// output (a live UAF-ish bug in the old `g_outputs[i] = g_outputs[--n]` compaction).
 static TychoWlOutput g_outputs[TYCHO_WL_MAX_OUTPUTS];
-static int g_n_outputs = 0;
+static int g_n_outputs = 0; // live entries, for convenience only
 
 static void wl_push_event(TychoWlWindow *tw, int32_t kind, int32_t a, int32_t b, int32_t c) {
   if (!tw) return;
-  if (tw->ev_count == TYCHO_WL_MAX_EVENTS) {
-    tw->ev_head = (tw->ev_head + 1) % TYCHO_WL_MAX_EVENTS;
-    tw->ev_count--;
-  }
-  TychoWlEvent *e = &tw->events[tw->ev_tail];
-  e->kind = kind;
-  e->a = a;
-  e->b = b;
-  e->c = c;
-  tw->ev_tail = (tw->ev_tail + 1) % TYCHO_WL_MAX_EVENTS;
-  tw->ev_count++;
+  tycho_ring_push(&tw->ev, kind, a, b, c);
 }
 
 static TychoWlWindow *wl_find_window(struct wl_proxy *surface);
 
+// One event per string: a multi-character IME preedit is a single queue entry
+// instead of one per code point (which overflowed the ring on long input).
 static void wl_push_utf8(TychoWlWindow *tw, int32_t kind, const char *s, int len) {
-  if (!tw || !s) return;
-  int i = 0;
-  while (i < len && s[i]) {
-    unsigned char c = (unsigned char)s[i];
-    uint32_t cp = 0;
-    int n = 1;
-    if (c < 0x80) cp = c;
-    else if ((c & 0xE0) == 0xC0 && i + 1 < len) {
-      cp = ((uint32_t)(c & 0x1F) << 6) | ((unsigned char)s[i + 1] & 0x3F);
-      n = 2;
-    } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
-      cp = ((uint32_t)(c & 0x0F) << 12) | (((unsigned char)s[i + 1] & 0x3F) << 6) |
-           ((unsigned char)s[i + 2] & 0x3F);
-      n = 3;
-    } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
-      cp = ((uint32_t)(c & 0x07) << 18) | (((unsigned char)s[i + 1] & 0x3F) << 12) |
-           (((unsigned char)s[i + 2] & 0x3F) << 6) | ((unsigned char)s[i + 3] & 0x3F);
-      n = 4;
-    }
-    wl_push_event(tw, kind, (int32_t)cp, 0, 0);
-    i += n;
-  }
+  if (!tw || !s || len <= 0) return;
+  tycho_ring_push_utf8(&tw->ev, kind, s, len);
 }
 
 static void ti_enter(void *d, struct wl_proxy *ti, struct wl_proxy *surface) {
@@ -447,6 +428,168 @@ static void destroy_with_request(struct wl_proxy *p, uint32_t destroy_opcode) {
 }
 
 // ---------------------------------------------------------------------------
+// Clipboard (wl_data_device_manager)
+//
+// The old implementation forwarded everything to the X11 backend's static
+// string, i.e. copy/paste only worked inside this process. This is the real
+// thing: a wl_data_source for writes, wl_data_offer.receive() for reads.
+// ---------------------------------------------------------------------------
+static struct wl_proxy *g_data_mgr, *g_data_device, *g_data_source;
+static struct wl_proxy *g_selection_offer, *g_pending_offer;
+static char g_pending_mime[64];
+static char g_offer_mime[64];
+static char *g_wl_clipboard = NULL;
+
+static void copy_str(char *dst, size_t cap, const char *src) {
+  size_t n;
+  if (!dst || cap == 0) return;
+  if (!src) {
+    dst[0] = 0;
+    return;
+  }
+  n = strlen(src);
+  if (n >= cap) n = cap - 1;
+  memcpy(dst, src, n);
+  dst[n] = 0;
+}
+
+static int mime_rank(const char *mime) {
+  if (!mime) return 0;
+  if (strcmp(mime, "text/plain;charset=utf-8") == 0) return 4;
+  if (strcmp(mime, "UTF8_STRING") == 0) return 3;
+  if (strcmp(mime, "text/plain") == 0) return 2;
+  if (strcmp(mime, "STRING") == 0) return 1;
+  return 0;
+}
+
+static void do_offer(void *d, struct wl_proxy *offer, const char *mime) {
+  (void)d;
+  (void)offer;
+  if (mime_rank(mime) > mime_rank(g_pending_mime)) {
+    copy_str(g_pending_mime, sizeof(g_pending_mime), mime);
+  }
+}
+static void do_source_actions(void *d, struct wl_proxy *offer, uint32_t actions) {
+  (void)d; (void)offer; (void)actions;
+}
+static void do_action(void *d, struct wl_proxy *offer, uint32_t action) {
+  (void)d; (void)offer; (void)action;
+}
+
+static const struct {
+  void (*offer)(void *, struct wl_proxy *, const char *);
+  void (*source_actions)(void *, struct wl_proxy *, uint32_t);
+  void (*action)(void *, struct wl_proxy *, uint32_t);
+} data_offer_listener = {do_offer, do_source_actions, do_action};
+
+static void dd_data_offer(void *d, struct wl_proxy *dev, struct wl_proxy *offer) {
+  (void)d;
+  (void)dev;
+  // The mime list arrives on this proxy before `selection`, so listen now.
+  g_pending_offer = offer;
+  g_pending_mime[0] = 0;
+  add_listener(offer, &data_offer_listener, NULL);
+}
+static void dd_enter(void *d, struct wl_proxy *dev, uint32_t serial, struct wl_proxy *surface,
+                     wl_fixed_t x, wl_fixed_t y, struct wl_proxy *offer) {
+  (void)d; (void)dev; (void)serial; (void)surface; (void)x; (void)y; (void)offer;
+}
+static void dd_leave(void *d, struct wl_proxy *dev) { (void)d; (void)dev; }
+static void dd_motion(void *d, struct wl_proxy *dev, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
+  (void)d; (void)dev; (void)time; (void)x; (void)y;
+}
+static void dd_drop(void *d, struct wl_proxy *dev) { (void)d; (void)dev; }
+
+static void dd_selection(void *d, struct wl_proxy *dev, struct wl_proxy *offer) {
+  (void)d;
+  (void)dev;
+  if (g_selection_offer && g_selection_offer != offer) {
+    W.proxy_marshal(g_selection_offer, 2); // destroy
+    W.proxy_destroy(g_selection_offer);
+  }
+  g_selection_offer = offer;
+  if (offer && offer == g_pending_offer) {
+    memcpy(g_offer_mime, g_pending_mime, sizeof(g_offer_mime));
+  } else if (!offer) {
+    g_offer_mime[0] = 0;
+  }
+}
+
+static const struct {
+  void (*data_offer)(void *, struct wl_proxy *, struct wl_proxy *);
+  void (*enter)(void *, struct wl_proxy *, uint32_t, struct wl_proxy *, wl_fixed_t, wl_fixed_t,
+                struct wl_proxy *);
+  void (*leave)(void *, struct wl_proxy *);
+  void (*motion)(void *, struct wl_proxy *, uint32_t, wl_fixed_t, wl_fixed_t);
+  void (*drop)(void *, struct wl_proxy *);
+  void (*selection)(void *, struct wl_proxy *, struct wl_proxy *);
+} data_device_listener = {dd_data_offer, dd_enter, dd_leave, dd_motion, dd_drop, dd_selection};
+
+static void ds_target(void *d, struct wl_proxy *src, const char *mime) {
+  (void)d; (void)src; (void)mime;
+}
+// The compositor hands us a pipe end; write the clipboard text and close it.
+static void ds_send(void *d, struct wl_proxy *src, const char *mime, int32_t fd) {
+  (void)d;
+  (void)src;
+  (void)mime;
+  if (fd >= 0) {
+    if (g_wl_clipboard) {
+      size_t len = strlen(g_wl_clipboard);
+      size_t off = 0;
+      while (off < len) {
+        ssize_t n = write(fd, g_wl_clipboard + off, len - off);
+        if (n <= 0) break;
+        off += (size_t)n;
+      }
+    }
+    close(fd);
+  }
+}
+// Cancelled sources are retired on the next poll, never from inside their own
+// dispatch: destroying a proxy while libwayland is still iterating its events
+// is how clients get "invalid object" aborts.
+#define TYCHO_WL_GC_MAX 8
+static struct wl_proxy *g_gc_sources[TYCHO_WL_GC_MAX];
+static int g_gc_count = 0;
+
+static void ds_cancelled(void *d, struct wl_proxy *src) {
+  (void)d;
+  if (g_data_source == src) g_data_source = NULL;
+  if (g_gc_count < TYCHO_WL_GC_MAX) g_gc_sources[g_gc_count++] = src;
+}
+
+static void wl_gc_sources(void) {
+  while (g_gc_count > 0) {
+    g_gc_count--;
+    destroy_with_request(g_gc_sources[g_gc_count], 1); // data_source.destroy
+    g_gc_sources[g_gc_count] = NULL;
+  }
+}
+static void ds_drop_performed(void *d, struct wl_proxy *src) { (void)d; (void)src; }
+static void ds_finished(void *d, struct wl_proxy *src) { (void)d; (void)src; }
+static void ds_action(void *d, struct wl_proxy *src, uint32_t action) {
+  (void)d; (void)src; (void)action;
+}
+
+static const struct {
+  void (*target)(void *, struct wl_proxy *, const char *);
+  void (*send)(void *, struct wl_proxy *, const char *, int32_t);
+  void (*cancelled)(void *, struct wl_proxy *);
+  void (*dnd_drop_performed)(void *, struct wl_proxy *);
+  void (*dnd_finished)(void *, struct wl_proxy *);
+  void (*action)(void *, struct wl_proxy *, uint32_t);
+} data_source_listener = {ds_target,          ds_send,   ds_cancelled,
+                          ds_drop_performed, ds_finished, ds_action};
+
+static void wl_ensure_data_device(void) {
+  if (g_data_device || !g_data_mgr || !g_seat || !W.data_device_iface) return;
+  g_data_device =
+      W.proxy_marshal_constructor(g_data_mgr, 1, W.data_device_iface, NULL, g_seat);
+  if (g_data_device) add_listener(g_data_device, &data_device_listener, NULL);
+}
+
+// ---------------------------------------------------------------------------
 // Library loading
 // ---------------------------------------------------------------------------
 #define LOAD_SYM(lib, dst, name)                         \
@@ -482,6 +625,10 @@ static int load_wayland(void) {
   LOAD_SYM(lib, W.keyboard_iface, "wl_keyboard_interface");
   LOAD_SYM(lib, W.output_iface, "wl_output_interface");
   LOAD_SYM(lib, W.shm_iface, "wl_shm_interface");
+  LOAD_SYM(lib, W.data_device_manager_iface, "wl_data_device_manager_interface");
+  LOAD_SYM(lib, W.data_device_iface, "wl_data_device_interface");
+  LOAD_SYM(lib, W.data_source_iface, "wl_data_source_interface");
+  LOAD_SYM(lib, W.data_offer_iface, "wl_data_offer_interface");
   W.lib = lib;
   return 1;
 }
@@ -546,6 +693,18 @@ static uint32_t evdev_fallback_keysym(uint32_t key) {
     case 105: return 0xff51; // Left
     case 106: return 0xff53; // Right
     case 108: return 0xff54; // Down
+    // Navigation cluster: KeyCode names all of these, so the fallback table
+    // must not leave them as Unknown(evdev).
+    case 102: return 0xff50; // Home
+    case 107: return 0xff57; // End
+    case 104: return 0xff55; // PageUp
+    case 109: return 0xff56; // PageDown
+    case 110: return 0xff63; // Insert
+    case 111: return 0xffff; // Delete
+    // Super: X11 Mod4 keysyms (Super_L/R). xkb resolves these normally, the
+    // fallback only needs the left one for `super_key` to register.
+    case 125: return 0xffeb; // Super_L
+    case 126: return 0xffec; // Super_R
     default: return 0;
   }
 }
@@ -585,7 +744,8 @@ static void kb_keymap(void *d, struct wl_proxy *kb, uint32_t format, int32_t fd,
 
 static void kb_enter(void *d, struct wl_proxy *kb, uint32_t serial, struct wl_proxy *surface,
                      struct wl_array *keys) {
-  (void)d; (void)kb; (void)serial; (void)keys;
+  (void)d; (void)kb; (void)keys;
+  g_input_serial = serial;
   TychoWlWindow *tw = wl_find_window(surface);
   g_keyboard_focus = tw;
   if (tw) {
@@ -606,8 +766,9 @@ static void kb_leave(void *d, struct wl_proxy *kb, uint32_t serial, struct wl_pr
 
 static void kb_key(void *d, struct wl_proxy *kb, uint32_t serial, uint32_t time, uint32_t key,
                    uint32_t state) {
-  (void)d; (void)kb; (void)serial; (void)time;
+  (void)d; (void)kb; (void)time;
   if (!g_keyboard_focus) return;
+  g_input_serial = serial; // clipboard set_selection needs a recent input serial
   uint32_t ks = keysym_for(key);
   if (ks == 0) return;
   // state: 0 = released, 1 = pressed (2 = repeated, wl_keyboard v10+).
@@ -634,6 +795,8 @@ static void kb_modifiers(void *d, struct wl_proxy *kb, uint32_t serial, uint32_t
   if (X.state_mod_name_is_active(X.state, "Lock", effective) > 0) m |= 2;
   if (X.state_mod_name_is_active(X.state, "Control", effective) > 0) m |= 4;
   if (X.state_mod_name_is_active(X.state, "Mod1", effective) > 0) m |= 8;
+  // Mod4 is Super/Windows/Command; Modifiers.super_key is bit 64.
+  if (X.state_mod_name_is_active(X.state, "Mod4", effective) > 0) m |= 64;
   g_xmods = m;
 }
 
@@ -689,6 +852,7 @@ static void ptr_enter(void *d, struct wl_proxy *p, uint32_t serial, struct wl_pr
                       wl_fixed_t x, wl_fixed_t y) {
   (void)d; (void)p;
   g_pointer_serial = serial;
+  g_input_serial = serial;
   TychoWlWindow *tw = wl_find_window(surface);
   g_pointer_focus = tw;
   if (!tw) return;
@@ -718,6 +882,7 @@ static void ptr_button(void *d, struct wl_proxy *p, uint32_t serial, uint32_t ti
                        uint32_t button, uint32_t state) {
   (void)d; (void)p; (void)time;
   g_pointer_serial = serial;
+  g_input_serial = serial;
   TychoWlWindow *tw = g_pointer_focus;
   if (!tw) return;
   // Linux input codes -> X11 button numbers (1=left, 2=middle, 3=right, 8/9=side).
@@ -800,6 +965,7 @@ static void seat_capabilities(void *d, struct wl_proxy *seat, uint32_t caps) {
   (void)d;
   int has_pointer = (caps & 1) != 0;
   int has_keyboard = (caps & 2) != 0;
+  wl_ensure_data_device();
   if (has_pointer && !g_pointer) {
     g_pointer = W.proxy_marshal_constructor(seat, 0, W.pointer_iface, NULL);
     add_listener(g_pointer, &pointer_listener, NULL);
@@ -843,7 +1009,10 @@ static void out_geometry(void *d, struct wl_proxy *o, int32_t x, int32_t y, int3
   (void)transform;
 }
 static void out_mode(void *d, struct wl_proxy *o, uint32_t f, int32_t w, int32_t h, int32_t r) {
-  (void)d; (void)o; (void)f; (void)w; (void)h; (void)r;
+  (void)o; (void)w; (void)h;
+  TychoWlOutput *out = (TychoWlOutput *)d;
+  // r is the vertical refresh in mHz; flags bit 0 = WL_OUTPUT_MODE_CURRENT.
+  if (out && (f & 1u) && r > 0) out->refresh_mhz = (int)r;
 }
 static void out_done(void *d, struct wl_proxy *o) { (void)d; (void)o; }
 static void out_scale(void *d, struct wl_proxy *o, int32_t factor) {
@@ -892,15 +1061,23 @@ static void registry_global(void *d, struct wl_proxy *reg, uint32_t name, const 
     wl_ensure_text_input();
   } else if (strcmp(iface, "wl_shm") == 0 && !g_shm) {
     g_shm = bind_global(name, W.shm_iface, 1);
-  } else if (strcmp(iface, "wl_output") == 0 && g_n_outputs < TYCHO_WL_MAX_OUTPUTS) {
-    TychoWlOutput *out = &g_outputs[g_n_outputs];
-    out->proxy = bind_global(name, W.output_iface, min_u32(version, 2));
-    out->name = name;
-    out->scale = 1;
-    if (out->proxy) {
-      add_listener(out->proxy, &output_listener, out);
-      g_n_outputs++;
+  } else if (strcmp(iface, "wl_output") == 0) {
+    for (int i = 0; i < TYCHO_WL_MAX_OUTPUTS; i++) {
+      TychoWlOutput *out = &g_outputs[i];
+      if (out->proxy) continue;
+      out->proxy = bind_global(name, W.output_iface, min_u32(version, 2));
+      out->name = name;
+      out->scale = 1;
+      out->refresh_mhz = 0;
+      if (out->proxy) {
+        add_listener(out->proxy, &output_listener, out);
+        g_n_outputs++;
+      }
+      break;
     }
+  } else if (strcmp(iface, "wl_data_device_manager") == 0 && !g_data_mgr) {
+    g_data_mgr = bind_global(name, W.data_device_manager_iface, min_u32(version, 3));
+    wl_ensure_data_device();
   } else if (strcmp(iface, "zxdg_decoration_manager_v1") == 0 && !g_deco_mgr) {
     g_deco_mgr = bind_global(name, &zxdg_decoration_manager_iface, 1);
   } else if (strcmp(iface, "zwp_pointer_constraints_v1") == 0 && !g_constraints) {
@@ -915,20 +1092,24 @@ static void registry_global(void *d, struct wl_proxy *reg, uint32_t name, const 
 
 static void registry_global_remove(void *d, struct wl_proxy *reg, uint32_t name) {
   (void)d; (void)reg;
-  for (int i = 0; i < g_n_outputs; i++) {
-    if (g_outputs[i].name == name) {
-      struct wl_proxy *gone = g_outputs[i].proxy;
-      for (int w = 0; w < TYCHO_WL_MAX_WINDOWS; w++) {
-        TychoWlWindow *tw = g_wl_windows[w];
-        if (!tw) continue;
-        for (int k = 0; k < tw->n_entered; k++) {
-          if (tw->entered[k] == gone) tw->entered[k] = tw->entered[--tw->n_entered];
-        }
+  for (int i = 0; i < TYCHO_WL_MAX_OUTPUTS; i++) {
+    struct wl_proxy *gone;
+    if (!g_outputs[i].proxy || g_outputs[i].name != name) continue;
+    gone = g_outputs[i].proxy;
+    for (int w = 0; w < TYCHO_WL_MAX_WINDOWS; w++) {
+      TychoWlWindow *tw = g_wl_windows[w];
+      if (!tw) continue;
+      for (int k = 0; k < tw->n_entered; k++) {
+        if (tw->entered[k] == gone) tw->entered[k] = tw->entered[--tw->n_entered];
       }
-      W.proxy_destroy(gone);
-      g_outputs[i] = g_outputs[--g_n_outputs];
-      return;
     }
+    W.proxy_destroy(gone);
+    // Clear the slot in place. Compacting the array would invalidate the
+    // `user_data` pointer registered with the *moved* output's listener, so its
+    // next event would land in the wrong slot.
+    memset(&g_outputs[i], 0, sizeof(g_outputs[i]));
+    if (g_n_outputs > 0) g_n_outputs--;
+    return;
   }
 }
 
@@ -968,7 +1149,9 @@ static void xdg_surface_configure(void *d, struct wl_proxy *xs, uint32_t serial)
       tw->width = tw->pending_w;
       tw->height = tw->pending_h;
       tw->resized = 1;
-      wl_push_event(tw, 2, tw->width, tw->height, 0);
+      // Configure sizes are logical; the rest of the stack (macOS/Win32) speaks
+      // physical pixels and the surface carries set_buffer_scale(scale).
+      wl_push_event(tw, 2, tw->width * tw->scale, tw->height * tw->scale, 0);
     }
     tw->fullscreen = tw->pending_fs;
     tw->configured = 1;
@@ -1031,6 +1214,47 @@ static const struct {
 // ---------------------------------------------------------------------------
 // Backend entry points (called from window_stub.c)
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// HiDPI: xdg_toplevel.configure speaks logical pixels while the rest of the
+// stack (and the swapchain) speaks physical pixels. Publish the largest output
+// scale through wl_surface.set_buffer_scale (opcode 8) and report physical
+// sizes, otherwise a 2x screen renders a blurry half-resolution image.
+// ---------------------------------------------------------------------------
+static int wl_window_scale(TychoWlWindow *tw) {
+  int best = 0;
+  for (int k = 0; k < tw->n_entered; k++) {
+    for (int i = 0; i < TYCHO_WL_MAX_OUTPUTS; i++) {
+      if (g_outputs[i].proxy == tw->entered[k] && g_outputs[i].scale > best) {
+        best = g_outputs[i].scale;
+      }
+    }
+  }
+  if (best == 0) {
+    for (int i = 0; i < TYCHO_WL_MAX_OUTPUTS; i++) {
+      if (g_outputs[i].proxy && g_outputs[i].scale > best) best = g_outputs[i].scale;
+    }
+  }
+  return best > 0 ? best : 1;
+}
+
+static void wl_apply_scale(TychoWlWindow *tw, int scale) {
+  if (scale <= 0) scale = 1;
+  if (tw->scale == scale) return;
+  tw->scale = scale;
+  if (tw->surface) {
+    W.proxy_marshal(tw->surface, 8, scale); // set_buffer_scale
+    if (g_wl) W.display_flush(g_wl);
+  }
+  tw->resized = 1;
+  wl_push_event(tw, TYCHO_EV_RESIZED, tw->width * tw->scale, tw->height * tw->scale, 0);
+}
+
+static void wl_sync_scales(void) {
+  for (int i = 0; i < TYCHO_WL_MAX_WINDOWS; i++) {
+    if (g_wl_windows[i]) wl_apply_scale(g_wl_windows[i], wl_window_scale(g_wl_windows[i]));
+  }
+}
+
 static void mark_all_closed(void) {
   for (int i = 0; i < TYCHO_WL_MAX_WINDOWS; i++) {
     TychoWlWindow *tw = g_wl_windows[i];
@@ -1077,6 +1301,8 @@ uint64_t tycho_wl_create(int32_t w, int32_t h, const char *title) {
   if (!tw) return 0;
   tw->width = w > 0 ? w : 1;
   tw->height = h > 0 ? h : 1;
+  tw->scale = 1;
+  tw->cursor_shape = -1;
   tw->focused = 0;
   tw->surface = W.proxy_marshal_constructor(g_compositor, 0, W.surface_iface, NULL);
   if (!tw->surface) {
@@ -1104,6 +1330,8 @@ uint64_t tycho_wl_create(int32_t w, int32_t h, const char *title) {
   for (int i = 0; i < 20 && !tw->configured; i++) {
     if (W.display_roundtrip(g_wl) < 0) break;
   }
+  // Output scale is only known after the roundtrip above.
+  wl_apply_scale(tw, wl_window_scale(tw));
   return (uint64_t)(uintptr_t)tw;
 }
 
@@ -1122,6 +1350,9 @@ void tycho_wl_destroy(uint64_t p) {
   }
   if (g_pointer_focus == tw) g_pointer_focus = NULL;
   if (g_keyboard_focus == tw) g_keyboard_focus = NULL;
+  // IME callbacks (ti_preedit/ti_commit) dereference g_ti_focus without checking
+  // whether the window still exists, so it must be cleared with the others.
+  if (g_ti_focus == tw) g_ti_focus = NULL;
   unlock_pointer(tw);
   destroy_with_request(tw->decoration, 0);
   destroy_with_request(tw->toplevel, 0);
@@ -1145,6 +1376,10 @@ void tycho_wl_poll(void) {
   }
   W.display_dispatch_pending(g_wl);
   if (W.display_get_error(g_wl) != 0) mark_all_closed(); // compositor went away
+  // surface_enter / output scale changes only take effect here.
+  wl_sync_scales();
+  // Destroy cancelled clipboard sources outside of event dispatch.
+  wl_gc_sources();
 }
 
 int32_t tycho_wl_should_close(uint64_t p) {
@@ -1157,14 +1392,17 @@ void tycho_wl_set_should_close(uint64_t p, int32_t v) {
   if (tw) tw->should_close = v ? 1 : 0;
 }
 
+// Physical pixels, like the macOS (bounds * scale) and Win32 (DPI aware)
+// backends: the swapchain allocates this many pixels and set_buffer_scale
+// maps them back onto the logical size.
 int32_t tycho_wl_width(uint64_t p) {
   TychoWlWindow *tw = (TychoWlWindow *)(uintptr_t)p;
-  return tw ? tw->width : 0;
+  return tw ? tw->width * tw->scale : 0;
 }
 
 int32_t tycho_wl_height(uint64_t p) {
   TychoWlWindow *tw = (TychoWlWindow *)(uintptr_t)p;
-  return tw ? tw->height : 0;
+  return tw ? tw->height * tw->scale : 0;
 }
 
 int32_t tycho_wl_take_resized(uint64_t p) {
@@ -1200,15 +1438,14 @@ int32_t tycho_wl_mouse_button(uint64_t p, int32_t btn) {
 
 int32_t tycho_wl_next_event(uint64_t p, int32_t *out4) {
   TychoWlWindow *tw = (TychoWlWindow *)(uintptr_t)p;
-  if (!tw || tw->ev_count <= 0) return 0;
-  TychoWlEvent ev = tw->events[tw->ev_head];
-  tw->ev_head = (tw->ev_head + 1) % TYCHO_WL_MAX_EVENTS;
-  tw->ev_count--;
-  out4[0] = ev.kind;
-  out4[1] = ev.a;
-  out4[2] = ev.b;
-  out4[3] = ev.c;
-  return 1;
+  if (!tw) return 0;
+  return tycho_ring_next(&tw->ev, out4);
+}
+
+moonbit_string_t tycho_wl_event_text(uint64_t p, int32_t off, int32_t len) {
+  TychoWlWindow *tw = (TychoWlWindow *)(uintptr_t)p;
+  if (!tw) return moonbit_make_string_raw(0);
+  return tycho_ring_text(&tw->ev, off, len);
 }
 
 uint64_t tycho_wl_surface(uint64_t p) {
@@ -1220,6 +1457,7 @@ void tycho_wl_set_cursor_mode(uint64_t p, int32_t mode) {
   TychoWlWindow *tw = (TychoWlWindow *)(uintptr_t)p;
   if (!tw) return;
   if (mode != 2) unlock_pointer(tw);
+  if (tw->cursor_mode != mode) tw->cursor_shape = -1; // mode switch overrides it
   tw->cursor_mode = mode;
   if (mode == 2 && !tw->locked && g_constraints && g_pointer) {
     // lock_pointer(id, surface, pointer, region=NULL, lifetime=PERSISTENT(2))
@@ -1235,6 +1473,10 @@ void tycho_wl_set_cursor_mode(uint64_t p, int32_t mode) {
 void tycho_wl_set_cursor_shape(uint64_t p, int32_t shape) {
   TychoWlWindow *tw = (TychoWlWindow *)(uintptr_t)p;
   if (!tw || !C.theme || !C.surface || tw->cursor_mode != 0) return;
+  // A hovering UI re-requests the same shape every frame; each call used to be
+  // a full theme_get_cursor + attach + damage + commit + set_cursor + flush.
+  if (tw->cursor_shape == shape) return;
+  tw->cursor_shape = shape;
   static const char *names[6] = {"left_ptr", "pointer", "xterm", "crosshair", "ew-resize", "ns-resize"};
   const char *name = (shape >= 0 && shape < 6) ? names[shape] : "left_ptr";
   struct wl_cursor *cur = C.theme_get_cursor(C.theme, name);
@@ -1274,16 +1516,81 @@ int32_t tycho_wl_is_fullscreen(uint64_t p) {
 double tycho_wl_content_scale(uint64_t p) {
   TychoWlWindow *tw = (TychoWlWindow *)(uintptr_t)p;
   if (!tw) return 1.0;
+  return (double)wl_window_scale(tw);
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard
+// ---------------------------------------------------------------------------
+void tycho_wl_set_clipboard(uint64_t p, const char *text) {
+  (void)p;
+  free(g_wl_clipboard);
+  g_wl_clipboard = text ? strdup(text) : NULL;
+  if (!g_wl || !text || !g_data_mgr || !W.data_source_iface) return;
+  wl_ensure_data_device();
+  if (!g_data_device) return;
+  g_data_source =
+      W.proxy_marshal_constructor(g_data_mgr, 0, W.data_source_iface, NULL);
+  if (!g_data_source) return;
+  add_listener(g_data_source, &data_source_listener, NULL);
+  // offer(mime_type): advertise what we can serve.
+  W.proxy_marshal(g_data_source, 0, "text/plain;charset=utf-8");
+  W.proxy_marshal(g_data_source, 0, "text/plain");
+  W.proxy_marshal(g_data_source, 0, "UTF8_STRING");
+  W.proxy_marshal(g_data_source, 0, "STRING");
+  // set_selection(data_source, serial): the serial must come from an input
+  // event, so a window that has never been interacted with cannot claim it.
+  W.proxy_marshal(g_data_device, 1, g_data_source, g_input_serial);
+  W.display_flush(g_wl);
+}
+
+uint64_t tycho_wl_get_clipboard(uint64_t p) {
+  int fds[2];
+  char buf[4096];
+  char *out = NULL;
+  size_t used = 0;
+  (void)p;
+  if (!g_wl || !g_data_device || !g_selection_offer || g_offer_mime[0] == 0) {
+    return (uint64_t)(uintptr_t)strdup(g_wl_clipboard ? g_wl_clipboard : "");
+  }
+  if (pipe(fds) != 0) return (uint64_t)(uintptr_t)strdup("");
+  // receive(mime_type, fd): the compositor forwards the pipe to the owner,
+  // whose send() handler writes the text and closes it.
+  W.proxy_marshal(g_selection_offer, 1, g_offer_mime, fds[1]);
+  W.display_flush(g_wl);
+  close(fds[1]);
+  for (;;) {
+    struct pollfd pfd;
+    ssize_t n;
+    pfd.fd = fds[0];
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 500) <= 0) break;
+    n = read(fds[0], buf, sizeof(buf));
+    if (n <= 0) break;
+    {
+      char *grown = (char *)realloc(out, used + (size_t)n + 1);
+      if (!grown) break;
+      out = grown;
+    }
+    memcpy(out + used, buf, (size_t)n);
+    used += (size_t)n;
+    if (used > (1u << 20)) break; // 1 MiB sanity cap
+  }
+  close(fds[0]);
+  if (!out) return (uint64_t)(uintptr_t)strdup(g_wl_clipboard ? g_wl_clipboard : "");
+  out[used] = 0;
+  return (uint64_t)(uintptr_t)out;
+}
+
+double tycho_wl_refresh_rate(void) {
   int best = 0;
-  for (int k = 0; k < tw->n_entered; k++) {
-    for (int i = 0; i < g_n_outputs; i++) {
-      if (g_outputs[i].proxy == tw->entered[k] && g_outputs[i].scale > best) {
-        best = g_outputs[i].scale;
-      }
+  for (int i = 0; i < TYCHO_WL_MAX_OUTPUTS; i++) {
+    if (g_outputs[i].proxy && g_outputs[i].refresh_mhz > best) {
+      best = g_outputs[i].refresh_mhz;
     }
   }
-  if (best == 0 && g_n_outputs > 0) best = g_outputs[0].scale;
-  return best > 0 ? (double)best : 1.0;
+  return best > 0 ? (double)best / 1000.0 : 0.0;
 }
 
 void tycho_wl_wait_events(int32_t timeout_ms) {
