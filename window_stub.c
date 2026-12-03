@@ -2,6 +2,8 @@
 // On Linux, dispatches at runtime between window_wayland.c and window_x11.c;
 // on Windows / macOS, window_win32.c / window_macos.c export tycho_win_* directly.
 #include "moonbit.h"
+#include "window_common.h"
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,10 +34,14 @@ extern int32_t tycho_wl_next_event(uint64_t p, int32_t *out4);
 extern uint64_t tycho_wl_surface(uint64_t p);
 extern void tycho_wl_set_cursor_mode(uint64_t p, int32_t mode);
 extern void tycho_wl_set_cursor_shape(uint64_t p, int32_t shape);
+extern void tycho_wl_set_clipboard(uint64_t p, const char *text);
+extern uint64_t tycho_wl_get_clipboard(uint64_t p);
 extern void tycho_wl_set_fullscreen(uint64_t p, int32_t fs);
 extern int32_t tycho_wl_is_fullscreen(uint64_t p);
 extern double tycho_wl_content_scale(uint64_t p);
 extern void tycho_wl_wait_events(int32_t timeout_ms);
+extern double tycho_wl_refresh_rate(void);
+extern moonbit_string_t tycho_wl_event_text(uint64_t p, int32_t off, int32_t len);
 
 // X11 backend functions (window_x11.c)
 extern int tycho_x11_connect(void);
@@ -66,6 +72,8 @@ extern void tycho_x11_set_bg_color(uint64_t p, int32_t r, int32_t g, int32_t b);
 extern int32_t tycho_x11_has_pending_sync(uint64_t p);
 extern void tycho_x11_finish_sync(uint64_t p);
 extern int tycho_x11_wait_events(int32_t timeout_ms);
+extern double tycho_x11_refresh_rate(uint64_t p);
+extern moonbit_string_t tycho_x11_event_text(uint64_t p, int32_t off, int32_t len);
 
 static double now_sec(void) {
   struct timespec ts;
@@ -194,12 +202,16 @@ MOONBIT_FFI_EXPORT void tycho_win_set_cursor_shape(uint64_t p, int32_t shape) {
   if (g_use_wayland) tycho_wl_set_cursor_shape(p, shape); else tycho_x11_set_cursor_shape(p, shape);
 }
 
+// Both Linux backends implement a real desktop clipboard now (X11 CLIPBOARD
+// selection / wl_data_device); this used to forward Wayland to the in-process
+// X11 static string.
 MOONBIT_FFI_EXPORT void tycho_win_set_clipboard(uint64_t p, uint64_t text_ptr) {
-  tycho_x11_set_clipboard(p, (const char *)(uintptr_t)text_ptr);
+  const char *text = (const char *)(uintptr_t)text_ptr;
+  if (g_use_wayland) tycho_wl_set_clipboard(p, text); else tycho_x11_set_clipboard(p, text);
 }
 
 MOONBIT_FFI_EXPORT uint64_t tycho_win_get_clipboard(uint64_t p) {
-  return tycho_x11_get_clipboard(p);
+  return g_use_wayland ? tycho_wl_get_clipboard(p) : tycho_x11_get_clipboard(p);
 }
 
 MOONBIT_FFI_EXPORT void tycho_win_set_fullscreen(uint64_t p, int32_t fs) {
@@ -239,6 +251,29 @@ MOONBIT_FFI_EXPORT void tycho_win_wait_events(int32_t timeout_ms) {
   nanosleep(&ts, NULL);
 }
 
+// Refresh rate per backend: wl_output.mode on Wayland, XRandR on X11. This
+// symbol used to only exist in the "no backend at all" fallback below, so
+// calling refresh_rate() on Linux failed to link.
+MOONBIT_FFI_EXPORT double tycho_win_refresh_rate(void) {
+  double hz = g_use_wayland ? tycho_wl_refresh_rate() : tycho_x11_refresh_rate(0);
+  return hz > 0.0 ? hz : 60.0;
+}
+
+// Batched event pull: one FFI crossing per batch (see poll_events_into).
+MOONBIT_FFI_EXPORT int32_t tycho_win_next_events(uint64_t p, int32_t *out,
+                                                int32_t max_events) {
+  int32_t n = 0;
+  while (n < max_events && tycho_win_next_event(p, out + n * 4)) n++;
+  return n;
+}
+
+// Materialises a pooled text event as a MoonBit (UTF-16) string.
+MOONBIT_FFI_EXPORT moonbit_string_t tycho_win_event_text(uint64_t p, int32_t off,
+                                                         int32_t len) {
+  return g_use_wayland ? tycho_wl_event_text(p, off, len)
+                       : tycho_x11_event_text(p, off, len);
+}
+
 #elif !defined(_WIN32) && !defined(__APPLE__) && !defined(__ANDROID__)
 MOONBIT_FFI_EXPORT int32_t tycho_win_init(void) { return 0; }
 MOONBIT_FFI_EXPORT void tycho_win_terminate(void) {}
@@ -274,6 +309,14 @@ MOONBIT_FFI_EXPORT void tycho_win_set_bg_color(uint64_t p, int32_t r, int32_t g,
 MOONBIT_FFI_EXPORT int32_t tycho_win_has_pending_sync(uint64_t p) { (void)p; return 0; }
 MOONBIT_FFI_EXPORT void tycho_win_finish_sync(uint64_t p) { (void)p; }
 MOONBIT_FFI_EXPORT void tycho_win_wait_events(int32_t timeout_ms) { (void)timeout_ms; }
+MOONBIT_FFI_EXPORT int32_t tycho_win_next_events(uint64_t p, int32_t *out,
+                                                int32_t max_events) {
+  (void)p; (void)out; (void)max_events; return 0;
+}
+MOONBIT_FFI_EXPORT moonbit_string_t tycho_win_event_text(uint64_t p, int32_t off,
+                                                         int32_t len) {
+  (void)p; (void)off; (void)len; return moonbit_make_string_raw(0);
+}
 MOONBIT_FFI_EXPORT double tycho_win_refresh_rate(void) { return 60.0; }
 MOONBIT_FFI_EXPORT int32_t tycho_win_is_wayland(void) { return 0; }
 #endif
@@ -320,6 +363,46 @@ struct TychoVkAndroidSurfaceCreateInfoKHR {
   uint32_t flags;
   void *window; // ANativeWindow*
 };
+
+// These mirror the Vulkan headers' layout without including them (structs_stub.c
+// only enables the platform headers this build actually has). Vulkan's ABI is
+// fixed, so a mismatch here would silently hand the driver a garbage handle.
+// Layout: sType(4) + pad + pNext + flags(4) + pad + payload...
+#define TYCHO_PTR_BYTES ((int)(sizeof(void *)))
+TYCHO_STATIC_ASSERT(offsetof(struct TychoVkXlibSurfaceCreateInfoKHR, pNext) == TYCHO_PTR_BYTES,
+                    "VkXlibSurfaceCreateInfoKHR.pNext offset");
+TYCHO_STATIC_ASSERT(offsetof(struct TychoVkXlibSurfaceCreateInfoKHR, flags) == 2 * TYCHO_PTR_BYTES,
+                    "VkXlibSurfaceCreateInfoKHR.flags offset");
+TYCHO_STATIC_ASSERT(offsetof(struct TychoVkXlibSurfaceCreateInfoKHR, dpy) == 3 * TYCHO_PTR_BYTES,
+                    "VkXlibSurfaceCreateInfoKHR.dpy offset");
+TYCHO_STATIC_ASSERT(offsetof(struct TychoVkXlibSurfaceCreateInfoKHR, window) == 4 * TYCHO_PTR_BYTES,
+                    "VkXlibSurfaceCreateInfoKHR.window offset");
+TYCHO_STATIC_ASSERT(sizeof(struct TychoVkXlibSurfaceCreateInfoKHR) == 5 * TYCHO_PTR_BYTES,
+                    "VkXlibSurfaceCreateInfoKHR size");
+
+TYCHO_STATIC_ASSERT(offsetof(struct TychoVkWaylandSurfaceCreateInfoKHR, display) == 3 * TYCHO_PTR_BYTES,
+                    "VkWaylandSurfaceCreateInfoKHR.display offset");
+TYCHO_STATIC_ASSERT(offsetof(struct TychoVkWaylandSurfaceCreateInfoKHR, surface) == 4 * TYCHO_PTR_BYTES,
+                    "VkWaylandSurfaceCreateInfoKHR.surface offset");
+TYCHO_STATIC_ASSERT(sizeof(struct TychoVkWaylandSurfaceCreateInfoKHR) == 5 * TYCHO_PTR_BYTES,
+                    "VkWaylandSurfaceCreateInfoKHR size");
+
+TYCHO_STATIC_ASSERT(offsetof(struct TychoVkWin32SurfaceCreateInfoKHR, hinstance) == 3 * TYCHO_PTR_BYTES,
+                    "VkWin32SurfaceCreateInfoKHR.hinstance offset");
+TYCHO_STATIC_ASSERT(offsetof(struct TychoVkWin32SurfaceCreateInfoKHR, hwnd) == 4 * TYCHO_PTR_BYTES,
+                    "VkWin32SurfaceCreateInfoKHR.hwnd offset");
+TYCHO_STATIC_ASSERT(sizeof(struct TychoVkWin32SurfaceCreateInfoKHR) == 5 * TYCHO_PTR_BYTES,
+                    "VkWin32SurfaceCreateInfoKHR size");
+
+TYCHO_STATIC_ASSERT(offsetof(struct TychoVkMetalSurfaceCreateInfoEXT, pLayer) == 3 * TYCHO_PTR_BYTES,
+                    "VkMetalSurfaceCreateInfoEXT.pLayer offset");
+TYCHO_STATIC_ASSERT(sizeof(struct TychoVkMetalSurfaceCreateInfoEXT) == 4 * TYCHO_PTR_BYTES,
+                    "VkMetalSurfaceCreateInfoEXT size");
+
+TYCHO_STATIC_ASSERT(offsetof(struct TychoVkAndroidSurfaceCreateInfoKHR, window) == 3 * TYCHO_PTR_BYTES,
+                    "VkAndroidSurfaceCreateInfoKHR.window offset");
+TYCHO_STATIC_ASSERT(sizeof(struct TychoVkAndroidSurfaceCreateInfoKHR) == 4 * TYCHO_PTR_BYTES,
+                    "VkAndroidSurfaceCreateInfoKHR size");
 
 MOONBIT_FFI_EXPORT uint64_t tycho_xlib_surface_ci_new(uint64_t dpy, uint64_t win) {
   struct TychoVkXlibSurfaceCreateInfoKHR *ci =
@@ -412,13 +495,105 @@ MOONBIT_FFI_EXPORT void tycho_win_cstr_free(uint64_t p) {
   free((void *)(uintptr_t)p);
 }
 
-// Copies a C string into a MoonBit string (UTF-8 bytes widened to UTF-16 code
-// units one-to-one, same as the Vulkan helper this replaces).
+// Copies a C string into a MoonBit string.
+//
+// Every backend hands over UTF-8 (Win32 converts with CP_UTF8, macOS uses
+// `UTF8String`, X11 uses Xutf8LookupString). Widening the bytes one-to-one into
+// UTF-16 code units -- what this used to do -- turned each non-ASCII *byte*
+// into a separate Latin-1 code unit, so clipboard text came back as mojibake.
+// MoonBit strings are UTF-16, so decode properly (surrogate pairs included).
 MOONBIT_FFI_EXPORT moonbit_string_t tycho_win_read_cstr(uint64_t p) {
   const char *s = (const char *)(uintptr_t)p;
   if (!s) return moonbit_make_string_raw(0);
-  int32_t len = (int32_t)strlen(s);
-  moonbit_string_t out = moonbit_make_string_raw(len);
-  for (int32_t i = 0; i < len; i++) out[i] = (uint16_t)(unsigned char)s[i];
-  return out;
+  return tycho_utf8_to_moonbit_string(s, (int)strlen(s));
+}
+
+// ---------------------------------------------------------------------------
+// Self test for the shared event ring.
+//
+// The coalescing / overflow-priority / text-pool rules live in
+// `window_common.h` and are otherwise invisible to `moon test`, which can only
+// reach exported symbols. This lives in the platform-independent tail of the
+// stub so it exists on every target; each check sets one bit and
+// `window_wbtest.mbt` asserts the whole mask.
+// ---------------------------------------------------------------------------
+#define TYCHO_RING_TEST_ALL 1023
+
+MOONBIT_FFI_EXPORT int32_t tycho_win_test_event_ring(void) {
+  TychoEventRing q;
+  int32_t out4[4];
+  int32_t batch[4 * 4];
+  int ok = 0;
+  int i;
+
+  // 1. Consecutive moves coalesce; the latest position wins.
+  tycho_ring_init(&q);
+  tycho_ring_push(&q, TYCHO_EV_MOUSE_MOVE, 1, 2, 0);
+  tycho_ring_push(&q, TYCHO_EV_MOUSE_MOVE, 3, 4, 0);
+  tycho_ring_push(&q, TYCHO_EV_MOUSE_MOVE, 5, 6, 0);
+  if (q.count == 1 && q.events[q.head].a == 5 && q.events[q.head].b == 6) ok |= 1;
+
+  // 2. Any other event breaks the run.
+  tycho_ring_push(&q, TYCHO_EV_MOUSE_DOWN, 1, 0, 0);
+  tycho_ring_push(&q, TYCHO_EV_MOUSE_MOVE, 7, 8, 0);
+  if (q.count == 3 && tycho_ring_next(&q, out4) && out4[1] == 5 &&
+      tycho_ring_next(&q, out4) && out4[0] == TYCHO_EV_MOUSE_DOWN &&
+      tycho_ring_next(&q, out4) && out4[1] == 7) {
+    ok |= 2;
+  }
+
+  // 3. A full ring keeps a new lifecycle event and evicts the oldest input.
+  tycho_ring_init(&q);
+  for (i = 0; i < TYCHO_EVENT_CAPACITY; i++) {
+    tycho_ring_push(&q, TYCHO_EV_KEY_DOWN, i, 0, 0);
+  }
+  if (q.count == TYCHO_EVENT_CAPACITY) ok |= 4;
+  tycho_ring_push(&q, TYCHO_EV_SURFACE_DESTROYED, 0, 0, 0);
+  {
+    int found = 0;
+    int first_a = -1;
+    for (i = 0; i < q.count; i++) {
+      int pos = (q.head + i) % TYCHO_EVENT_CAPACITY;
+      if (q.events[pos].kind == TYCHO_EV_SURFACE_DESTROYED) found = 1;
+      if (i == 0) first_a = q.events[pos].a;
+    }
+    if (found && q.count == TYCHO_EVENT_CAPACITY && first_a == 1) ok |= 8;
+  }
+
+  // 4. Plain input is refused rather than evicting a lifecycle event.
+  tycho_ring_init(&q);
+  for (i = 0; i < TYCHO_EVENT_CAPACITY; i++) {
+    tycho_ring_push(&q, TYCHO_EV_APP_SUSPENDED, i, 0, 0);
+  }
+  if (tycho_ring_push(&q, TYCHO_EV_MOUSE_MOVE, 1, 1, 0) == 0 &&
+      q.count == TYCHO_EVENT_CAPACITY) {
+    ok |= 16;
+  }
+
+  // 5. Text: multi-code-point and surrogate-pair strings use the pool, a single
+  //    BMP code point keeps the legacy inline encoding.
+  tycho_ring_init(&q);
+  // 日本語 (3 x 3 bytes)
+  tycho_ring_push_utf8(&q, TYCHO_EV_IME_COMMIT, "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E", 9);
+  tycho_ring_push_utf8(&q, TYCHO_EV_TEXT, "a", 1);
+  // U+1F600, which does not fit a Char.
+  tycho_ring_push_utf8(&q, TYCHO_EV_TEXT, "\xF0\x9F\x98\x80", 4);
+  if (q.count == 3) ok |= 32;
+  if (tycho_ring_next(&q, out4) && out4[0] == TYCHO_EV_IME_COMMIT && out4[2] == 9 &&
+      out4[3] == TYCHO_EVENT_POOL_REF) {
+    ok |= 64;
+  }
+  if (tycho_ring_next(&q, out4) && out4[1] == 'a' && out4[3] == 0) ok |= 128;
+  if (tycho_ring_next(&q, out4) && out4[3] == TYCHO_EVENT_POOL_REF) ok |= 256;
+
+  // 6. Batch drain preserves order and stride.
+  tycho_ring_init(&q);
+  tycho_ring_push(&q, TYCHO_EV_CLOSE, 0, 0, 0);
+  tycho_ring_push(&q, TYCHO_EV_FOCUS, 1, 0, 0);
+  if (tycho_ring_next_batch(&q, batch, 4) == 2 && batch[0] == TYCHO_EV_CLOSE &&
+      batch[4] == TYCHO_EV_FOCUS) {
+    ok |= 512;
+  }
+
+  return ok;
 }
